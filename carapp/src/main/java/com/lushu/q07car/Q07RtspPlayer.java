@@ -466,10 +466,6 @@ public class Q07RtspPlayer {
     private int fuLen = 0;
     /** 当前 RTP 时间戳（用来判断一帧结束）。 */
     private long curRtpTs;
-    /** 调试：打印前几个 NAL 类型。 */
-    private int nalLog;
-    /** 调试：打印前几个 RTP 包。 */
-    private int dbg;
 
     private void rtpLoop() {
         byte[] buf = new byte[65535];
@@ -489,14 +485,6 @@ public class Q07RtspPlayer {
     }
 
     private void onRtp(byte[] data, int len) {
-        if (dbg < 8) {
-            dbg++;
-            StringBuilder h = new StringBuilder();
-            for (int i = 0; i < Math.min(len, 20); i++) h.append(String.format("%02X ", data[i]));
-            System.out.println("[pkt] len=" + len + " cc=" + (data[0] & 0x0F)
-                    + " v=" + ((data[0] >> 6) & 3) + " pt=" + (data[1] & 0x7F)
-                    + " mark=" + ((data[1] & 0x80) != 0) + "  " + h);
-        }
         if (len < 12) return;
         int cc = data[0] & 0x0F;
         int headerLen = 12 + cc * 4;
@@ -507,12 +495,6 @@ public class Q07RtspPlayer {
 
         int off = headerLen;
         int nalType = (data[off] >> 1) & 0x3F;
-        if (dbg < 12) {
-            dbg++;
-            Log.i(TAG, "pkt len=" + len + " cc=" + cc + " marker=" + marker
-                    + " ts=" + rtpTs + " pt=" + (data[1] & 0x7F) + " nalType=" + nalType
-                    + " b0=0x" + Integer.toHexString(data[off] & 0xff));
-        }
 
         if (nalType == NAL_AP) {
             // 聚合包：2 字节 payload header，然后重复 [2字节长度][NAL]

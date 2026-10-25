@@ -51,7 +51,6 @@ public class MainActivity extends Activity {
     private int cBg, cCard, cBorder, cText, cSub, cAccent, cOff, cRipple, cTabBg;
 
     private TextView status;
-    private TextView diag;
     private LinearLayout liveBox;
     private TextView liveHint;
     private String liveKey = "";
@@ -174,11 +173,6 @@ public class MainActivity extends Activity {
         setContentView(rootAll);
         switchTab(0);
 
-        // 长安 SDK：先走官方客户端 init（它那条 get_config_info 是成功的），
-        // 再直连系统服务调用 —— 顺序可能是授权关键
-        if (CaSdkTest.ENABLED) CaSdkTest.runOnce(this);
-        CaSdkDirect.runOnce(this);
-
         // 注意：刷新循环只在界面可见时跑（见 onResume/onPause）。
         // 之前是在这里挂了个 500ms 死循环，退到后台也一直跑，白烧 CPU + 一直重建视图。
     }
@@ -268,24 +262,6 @@ public class MainActivity extends Activity {
         liveBox.setOrientation(LinearLayout.VERTICAL);
         liveBox.setPadding(0, dp(6), 0, 0);
         live.addView(liveBox);
-
-        LinearLayout dg = card(page, "原始数据自检");
-        note(dg, "直接按属性 id 读一次，用来确认 SOA 通了、以及各下标含义。");
-        dg.addView(ghost("读取一次", new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                diag.setText("读取中…");
-                new Thread(new Runnable() {
-                    @Override public void run() { runDiagnostics(); }
-                }, "q07-diag").start();
-            }
-        }));
-        diag = new TextView(this);
-        diag.setTextSize(12f);
-        diag.setTextColor(cSub);
-        diag.setTypeface(Typeface.MONOSPACE);
-        diag.setPadding(0, dp(10), 0, 0);
-        diag.setLineSpacing(dp(3), 1f);
-        dg.addView(diag);
     }
 
     // ================================================================ 悬浮窗页
@@ -1228,42 +1204,6 @@ public class MainActivity extends Activity {
             String val = r.substring(p + 1);
             TextView tv = liveVals.get(i);
             if (!val.contentEquals(tv.getText())) tv.setText(val);
-        }
-    }
-
-    // ================================================================ SOA 自检
-
-    private void diag(final String s) {
-        Log.i(TAG, s);
-        ui.post(new Runnable() {
-            @Override public void run() { if (diag != null) diag.append(s + "\n"); }
-        });
-    }
-
-    private void runDiagnostics() {
-        Object[][] want = {
-                {0x00418037, 0, "挡位"},
-                {0x00418006, 0, "车速"},
-                {0x00419788, 25, "电量%"},
-                {0x00419307, 12, "高压电压"},
-                {0x00412055, 0, "剩余里程"},
-                {0x00501000, 0, "总里程"},
-                {0x00415244, 0, "左转向"},
-                {0x00415244, 1, "右转向"},
-        };
-        try {
-            SoaClient soa = new SoaClient();
-            if (!soa.init(this)) { diag("SOA 初始化失败（本机不是车机，正常）"); return; }
-            for (Object[] w : want) {
-                int id = (Integer) w[0];
-                int idx = (Integer) w[1];
-                int[] a = soa.read(id);
-                String v = (a == null) ? "null"
-                        : (idx < a.length ? String.valueOf(a[idx]) : Arrays.toString(a));
-                diag(String.format("0x%08X %-10s = %s", id, w[2], v));
-            }
-        } catch (Throwable t) {
-            diag("自检异常: " + t);
         }
     }
 }
