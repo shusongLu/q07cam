@@ -19,6 +19,16 @@ public class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         String action = intent != null ? intent.getAction() : null;
+
+        // 厂家的 init.se1000.rc 每次开机都会 setprop persist.log.start 1，
+        // 把 logcollector 拉起来（持续写 /sdcard/log/AdayoLog 并压缩日志）。
+        // 这里在开机后压回 0，logcollect.rc 里有对应的 stop 规则。
+        if (Intent.ACTION_BOOT_COMPLETED.equals(action)
+                || "android.intent.action.QUICKBOOT_POWERON".equals(action)
+                || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
+            suppressVendorLogCollector();
+        }
+
         if (!Prefs.getBool(context, Prefs.KEY_BOOT, true)) {
             Log.i(TAG, "boot(" + action + "): 已关闭开机自启");
             return;
@@ -38,6 +48,24 @@ public class BootReceiver extends BroadcastReceiver {
             Log.i(TAG, "boot(" + action + "): 已拉起 OverlayService");
         } catch (Throwable t) {
             Log.e(TAG, "boot 启动失败: " + t);
+        }
+    }
+
+    /**
+     * 把厂家日志采集压回关闭状态。
+     *
+     * init.se1000.rc 在开机时执行 setprop persist.log.start 1，
+     * 而 logcollect.rc 里有 on property:persist.log.start=0 → stop logcollector，
+     * 所以这里改成 0 即可让它在本次开机内停掉。
+     */
+    private static void suppressVendorLogCollector() {
+        try {
+            Class<?> sp = Class.forName("android.os.SystemProperties");
+            sp.getMethod("set", String.class, String.class)
+                    .invoke(null, "persist.log.start", "0");
+            Log.i(TAG, "boot: persist.log.start=0（停掉厂家日志采集）");
+        } catch (Throwable t) {
+            Log.w(TAG, "boot: 压制 logcollector 失败: " + t);
         }
     }
 }

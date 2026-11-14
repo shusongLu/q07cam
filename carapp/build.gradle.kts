@@ -35,8 +35,8 @@ android {
         applicationId = "com.changan.acscenter"
         minSdk = 30
         targetSdk = 30
-        versionCode = 29
-        versionName = "3.0"
+        versionCode = 30
+        versionName = "3.1"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -125,4 +125,5 @@ dependencies {
     // 涓嶈鍐嶅崟鐙姞涓€閬嶏紝鍚﹀垯 Duplicate class
     implementation(files("libs/CaSdkManager-0.5.52_developer_ca.aar"))
 }
+
 
