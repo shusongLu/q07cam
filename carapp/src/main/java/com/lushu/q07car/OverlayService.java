@@ -726,9 +726,9 @@ public class OverlayService extends Service {
             }
             if ((a = soa.read(ID_PT_LAMP)) != null && a.length > 25) { socPct = a[25]; any = true; }
             if ((a = soa.read(ID_VCU_STS)) != null && a.length > 21) {
-                // 实车标定（快充 31.6kW/388.7V/80.3A 现场）：a[1]=2 表示充电中。
-                // 原注释写 [0]=2 属于差一位（[0] 实测恒为 1），保留旧判据做兜底。
-                charging = (a[1] == 2) || (a[0] == 2) || (a[21] == 9);
+                // 2026-11-14 新车机实测：未充电时 a[1] 也恒为 2，原判据会造成永久误判。
+                // 只用 [0]（2=充电 / 3=放电）和 [21]（9=充电 / 0=放电）。
+                charging = (a[0] == 2) || (a[21] == 9);
                 any = true;
             }
             // 充放电功率：车机显示的是「电池包电压 × 电池包电流」（反编译能量 App 的

@@ -1,10 +1,10 @@
-import java.util.Properties
+﻿import java.util.Properties
 
 plugins {
     id("com.android.application")
 }
 
-// 复用仓库根的签名配置
+// 澶嶇敤浠撳簱鏍圭殑绛惧悕閰嶇疆
 val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties().apply {
     if (keystorePropsFile.exists()) keystorePropsFile.inputStream().use { load(it) }
@@ -12,20 +12,20 @@ val keystoreProps = Properties().apply {
 val hasReleaseKey = keystorePropsFile.exists() && !keystoreProps.getProperty("storeFile").isNullOrBlank()
 
 /**
- * Q07 车机正式 App（安装版）。
+ * Q07 杞︽満姝ｅ紡 App锛堝畨瑁呯増锛夈€?
  *
- * applicationId 使用 CAKJ 安装校验白名单里的空位名，
- * 这样 adb install 能放行（见 recon/install-bypass.md）。
+ * applicationId 浣跨敤 CAKJ 瀹夎鏍￠獙鐧藉悕鍗曢噷鐨勭┖浣嶅悕锛?
+ * 杩欐牱 adb install 鑳芥斁琛岋紙瑙?recon/install-bypass.md锛夈€?
  *
- * 2026-10-17：从 `de.dsa.ford.otaflash` 换成 `com.changan.acscenter` ——
- * 实测闭锁时车机会停掉非系统应用（recon/lock-kill-mechanism.md），
- * 而 `com.changan.acscenter` 同为 CAKJ 白名单空位，且该名字出现在
- * scenepower 的豁免名单字符串里，期望能躲过闭锁清理。可逆：改回即恢复。
+ * 2026-10-17锛氫粠 `de.dsa.ford.otaflash` 鎹㈡垚 `com.changan.acscenter` 鈥斺€?
+ * 瀹炴祴闂攣鏃惰溅鏈轰細鍋滄帀闈炵郴缁熷簲鐢紙recon/lock-kill-mechanism.md锛夛紝
+ * 鑰?`com.changan.acscenter` 鍚屼负 CAKJ 鐧藉悕鍗曠┖浣嶏紝涓旇鍚嶅瓧鍑虹幇鍦?
+ * scenepower 鐨勮眮鍏嶅悕鍗曞瓧绗︿覆閲岋紝鏈熸湜鑳借翰杩囬棴閿佹竻鐞嗐€傚彲閫嗭細鏀瑰洖鍗虫仮澶嶃€?
  *
- * 运行期能力（均已在车上实测）：
- *  - SOA 厂商 HIDL：普通 App 就能拿到（soatest 已验证）
- *  - 侧摄像头 H.265 RTSP：用厂商 libffmpeg.so
- *  - 悬浮窗：TYPE_APPLICATION_OVERLAY + SYSTEM_ALERT_WINDOW appop
+ * 杩愯鏈熻兘鍔涳紙鍧囧凡鍦ㄨ溅涓婂疄娴嬶級锛?
+ *  - SOA 鍘傚晢 HIDL锛氭櫘閫?App 灏辫兘鎷垮埌锛坰oatest 宸查獙璇侊級
+ *  - 渚ф憚鍍忓ご H.265 RTSP锛氱敤鍘傚晢 libffmpeg.so
+ *  - 鎮诞绐楋細TYPE_APPLICATION_OVERLAY + SYSTEM_ALERT_WINDOW appop
  */
 android {
     namespace = "com.lushu.q07car"
@@ -35,19 +35,19 @@ android {
         applicationId = "com.changan.acscenter"
         minSdk = 30
         targetSdk = 30
-        versionCode = 28
-        versionName = "2.9"
+        versionCode = 29
+        versionName = "3.0"
 
         ndk {
             abiFilters += "arm64-v8a"
         }
 
-        // 长安开发者平台的凭据从 keystore.properties 注入（该文件已在 .gitignore 里），
-        // 避免把 client secret 提交到公开仓库。
-        // 注意官方文档：ca_dev_client_id 是纯数字，**必须在前面加 \ 强制按字符串处理**，
-        // 否则会被解析成数字、SDK 的 getString 读不到。这里统一拼一个反斜杠。
-        // 正式/pre 两套由 SDK 依据 Settings.Global 的 ENVI_NET 选择
-        // （==1 走正式 https://huappDomain；≠1 走预发 http://pre-huapp.sda.changan.com.cn）。
+        // 闀垮畨寮€鍙戣€呭钩鍙扮殑鍑嵁浠?keystore.properties 娉ㄥ叆锛堣鏂囦欢宸插湪 .gitignore 閲岋級锛?
+        // 閬垮厤鎶?client secret 鎻愪氦鍒板叕寮€浠撳簱銆?
+        // 娉ㄦ剰瀹樻柟鏂囨。锛歝a_dev_client_id 鏄函鏁板瓧锛?*蹇呴』鍦ㄥ墠闈㈠姞 \ 寮哄埗鎸夊瓧绗︿覆澶勭悊**锛?
+        // 鍚﹀垯浼氳瑙ｆ瀽鎴愭暟瀛椼€丼DK 鐨?getString 璇讳笉鍒般€傝繖閲岀粺涓€鎷间竴涓弽鏂滄潬銆?
+        // 姝ｅ紡/pre 涓ゅ鐢?SDK 渚濇嵁 Settings.Global 鐨?ENVI_NET 閫夋嫨
+        // 锛?=1 璧版寮?https://huappDomain锛涒墵1 璧伴鍙?http://pre-huapp.sda.changan.com.cn锛夈€?
         manifestPlaceholders["caClientId"] =
             "\\" + (keystoreProps.getProperty("caClientId") ?: "guest")
         manifestPlaceholders["caClientSecret"] = keystoreProps.getProperty("caClientSecret") ?: "guest"
@@ -100,8 +100,8 @@ android {
     }
 }
 
-// ---------------------------------------------------------------- 厂商文件
-// 厂商 HIDL Java 类（recon/libs/soabridge/*.dex），构建时从 recon 拷贝
+// ---------------------------------------------------------------- 鍘傚晢鏂囦欢
+// 鍘傚晢 HIDL Java 绫伙紙recon/libs/soabridge/*.dex锛夛紝鏋勫缓鏃朵粠 recon 鎷疯礉
 val copyVendorDex = tasks.register<Copy>("copyVendorDex") {
     from(rootProject.file("recon/libs/soabridge")) { include("*.dex") }
     into(layout.projectDirectory.dir("src/main/assets"))
@@ -111,17 +111,18 @@ tasks.matching { it.name == "preBuild" }.configureEach {
     dependsOn(copyVendorDex)
 }
 
-// ---------------------------------------------------------------- 长安官方 SDK
+// ---------------------------------------------------------------- 闀垮畨瀹樻柟 SDK
 /**
- * 「长安开发者平台」下发的 CaSdkManager（客户端）：
- * 通过 AIDL 绑定车机上的 com.incall.apps.sdkservice（系统服务）。
+ * 銆岄暱瀹夊紑鍙戣€呭钩鍙般€嶄笅鍙戠殑 CaSdkManager锛堝鎴风锛夛細
+ * 閫氳繃 AIDL 缁戝畾杞︽満涓婄殑 com.incall.apps.sdkservice锛堢郴缁熸湇鍔★級銆?
  *
- * 注意：init() 要求 AndroidManifest 里配置 ca_dev_client_id / ca_dev_client_secret
- * （平台 → 开发文档 → 接入指南 → SDK服务集成），否则直接失败。
- * 现在填的是占位值，只用来验证"链路能不能绑上"。
+ * 娉ㄦ剰锛歩nit() 瑕佹眰 AndroidManifest 閲岄厤缃?ca_dev_client_id / ca_dev_client_secret
+ * 锛堝钩鍙?鈫?寮€鍙戞枃妗?鈫?鎺ュ叆鎸囧崡 鈫?SDK鏈嶅姟闆嗘垚锛夛紝鍚﹀垯鐩存帴澶辫触銆?
+ * 鐜板湪濉殑鏄崰浣嶅€硷紝鍙敤鏉ラ獙璇?閾捐矾鑳戒笉鑳界粦涓?銆?
  */
 dependencies {
-    // AAR 里已经自带 libs/*.jar（fastjson / libdatacenter / navi_sdk / voice_sdk），
-    // 不要再单独加一遍，否则 Duplicate class
+    // AAR 閲屽凡缁忚嚜甯?libs/*.jar锛坒astjson / libdatacenter / navi_sdk / voice_sdk锛夛紝
+    // 涓嶈鍐嶅崟鐙姞涓€閬嶏紝鍚﹀垯 Duplicate class
     implementation(files("libs/CaSdkManager-0.5.52_developer_ca.aar"))
 }
+
