@@ -53,28 +53,65 @@ public final class PluginManager {
         return dir == null ? null : new File(dir, PLUGIN_NAME);
     }
 
-    /** 实际加载的文件：先把外部目录的插件复制到应用内部，避免 ART 读取外部存储被拒。 */
-    private File activeFile() {
-        File inner = new File(ctx.getFilesDir(), "plugin-active.dex");
-        File ext = pluginFile();
-        try {
-            if (ext != null && ext.exists()) {
-                if (!inner.exists() || ext.lastModified() > inner.lastModified()
-                        || ext.length() != inner.length()) {
-                    java.io.FileInputStream in = new java.io.FileInputStream(ext);
-                    java.io.FileOutputStream out = new java.io.FileOutputStream(inner);
+    /**
+     * 把外部目录里的 plugin*.dex 全部同步到内部目录，返回可加载的完整 classpath。
+     *
+     * - 为什么复制：ART 直接 mmap 外部存储（FUSE）会被 EACCES 拒，复制到内部再加载最稳；
+     * - 为什么支持多个 dex：以后插件超过 65535 个方法时需要 classes2.dex，
+     *   只要命名成 plugin2.dex / plugin3.dex 就能一起加载，不用改壳。
+     */
+    private String syncAndBuildPath() {
+        File extDir = ctx.getExternalFilesDir(null);
+        File innerDir = ctx.getFilesDir();
+        StringBuilder cp = new StringBuilder();
+
+        java.util.List<File> sources = new java.util.ArrayList<>();
+        if (extDir != null && extDir.isDirectory()) {
+            File[] fs = extDir.listFiles((d, n) -> n.startsWith("plugin") && n.endsWith(".dex"));
+            if (fs != null) {
+                java.util.Arrays.sort(fs, java.util.Comparator.comparing(File::getName));
+                java.util.Collections.addAll(sources, fs);
+            }
+        }
+        // 主 dex 必须排第一
+        sources.sort((a, b) -> {
+            boolean pa = a.getName().equals(PLUGIN_NAME), pb = b.getName().equals(PLUGIN_NAME);
+            return pa == pb ? a.getName().compareTo(b.getName()) : (pa ? -1 : 1);
+        });
+
+        for (File src : sources) {
+            File dst = new File(innerDir, src.getName());
+            try {
+                if (!dst.exists() || src.length() != dst.length()
+                        || src.lastModified() > dst.lastModified()) {
+                    java.io.FileInputStream in = new java.io.FileInputStream(src);
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(dst);
                     byte[] buf = new byte[1 << 16];
                     int r;
                     while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
                     out.close();
                     in.close();
-                    Log.i(TAG, "plugin copied to internal: " + inner.length());
+                    Log.i(TAG, "synced " + src.getName() + " (" + dst.length() + ")");
+                }
+                if (cp.length() > 0) cp.append(File.pathSeparator);
+                cp.append(dst.getAbsolutePath());
+            } catch (Throwable t) {
+                Log.w(TAG, "sync " + src.getName() + " failed: " + t);
+            }
+        }
+
+        // 外部没有时，退回内部已有的（重启后仍然可用）
+        if (cp.length() == 0) {
+            File[] inner = innerDir.listFiles((d, n) -> n.startsWith("plugin") && n.endsWith(".dex"));
+            if (inner != null) {
+                java.util.Arrays.sort(inner, java.util.Comparator.comparing(File::getName));
+                for (File f : inner) {
+                    if (cp.length() > 0) cp.append(File.pathSeparator);
+                    cp.append(f.getAbsolutePath());
                 }
             }
-        } catch (Throwable t) {
-            Log.w(TAG, "copy plugin failed: " + t);
         }
-        return inner.exists() ? inner : ext;
+        return cp.toString();
     }
 
     private static long stamp(File f) {
@@ -83,20 +120,21 @@ public final class PluginManager {
 
     /** 文件变了才重新加载，避免每次回到前台都重建界面。 */
     public void ensureLoaded() {
-        long s = stamp(activeFile());
+        long s = stamp(pluginFile());
         if (plugin != null && s == loadedStamp) return;
-        if (s < 0) {
-            status = "未找到 plugin.dex";
-            showFallback();
-            return;
-        }
         reload();
     }
 
     public void reload() {
         destroy();
-        File f = activeFile();
-        if (f == null || !f.exists()) {
+        String cp = syncAndBuildPath();
+        if (cp.isEmpty()) {
+            status = "未找到 plugin.dex";
+            showFallback();
+            return;
+        }
+        File f = new File(cp.split(File.pathSeparator)[0]);
+        if (!f.exists()) {
             status = "未找到 plugin.dex";
             showFallback();
             return;
@@ -104,7 +142,7 @@ public final class PluginManager {
         try {
             File opt = new File(ctx.getCodeCacheDir(), "plugin-opt");
             if (!opt.exists()) opt.mkdirs();
-            loader = new DexClassLoader(f.getAbsolutePath(), opt.getAbsolutePath(), null,
+            loader = new DexClassLoader(cp, opt.getAbsolutePath(), null,
                     ctx.getClassLoader());
             Object o = Class.forName(ENTRY, true, loader).getDeclaredConstructor().newInstance();
             if (!(o instanceof Plugin)) {
