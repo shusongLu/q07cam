@@ -355,3 +355,81 @@ GPU   : governor=performance, min=max=800 MHz
 
 除语音外，其余每一项都对应一个在用的功能或安全项（DMS 疲劳监测、EVS 环视、ADAS、信号桥），
 **应用层没有可砍的余量**。
+
+### ★ AOT 编译：唯一找到的"零功能损失"提升
+
+厂商应用的 DEX 全部停在 `verify`（只校验、**不编译**，跑解释执行）：
+
+```
+com.incall.apps.navi.service    arm64: [status=verify] [reason=boot]
+com.incall.apps.speechassistant arm64: [status=verify] [reason=boot]
+com.incall.apps.sdkservice      arm64: [status=verify] [reason=boot]
+com.changan.acscenter           arm64: [status=speed-profile]（我们自己装的，反而有编译）
+```
+
+原因：本该在设备空闲时跑的 `bg-dexopt-job` 永远不会执行 ——
+这台车机的 Doze 是关掉的（`dumpsys deviceidle`：`mLightEnabled=false mDeepEnabled=false`），
+所以系统应用从出厂到现在一直没被 AOT 编译过。
+
+**做法**（shell 有权限，不需要 root）：
+
+```sh
+cmd package dump <pkg> | grep 'arm64:'     # 先看状态
+pm compile -m speed -f <pkg>               # 全量 AOT，几十秒到几分钟
+```
+
+**实测收益（语音助手，同口径 40 秒窗口）**：
+
+| 阶段 | CPU（单核 %） |
+|---|---|
+| 编译前 `verify` | 76 / 76 |
+| 编译后 `speed`，刚重启 | 43 / 60 / 48 |
+| 编译后 `speed`，半小时后复测 | **78 / 77 / 77** |
+
+**结论：AOT 编译没有带来可测的收益。** 刚重启那三个低值是进程初始化未完成的过渡态，
+等语音的唤醒引擎完全起来后，CPU 回到和编译前一模一样的水平。
+原因很清楚：这些进程的热点都在 **native 代码**里（高德地图引擎、讯飞唤醒引擎、
+soabridge HAL、g2d、EVS），AOT 只编译 Java/Kotlin 的 DEX，碰不到它们。
+
+系统性验证也支持这一点：编译后整机 62–69%（≈3.7–4.1 核），编译前 63–66%，差异在噪声内。
+
+**这件事仍然值得记录**：`verify` 状态说明这车机的 OTA 之后的 dexopt 没跑过
+（Doze 被关，`bg-dexopt-job` 永不执行），属于配置缺陷。编译本身无害（磁盘 +300 MB），
+但如果谁指望它"提速"，答案是**不会** —— 别在这上面浪费时间。
+
+**已编译清单（2026-11-29）**：
+
+| 包 | 之前 | 之后 | 耗时 |
+|---|---|---|---|
+| com.incall.apps.navi.service | verify | speed | 117 s |
+| com.incall.apps.navi | verify | speed | 190 s |
+| com.desaysv.ivi.dms | verify | speed | 243 s |
+| com.incall.apps.sdalauncher | verify | speed | 390 s |
+| com.changan.evs.appservice | verify | speed | 145 s |
+| com.incall.app.sdamediaservice | verify | speed | 229 s |
+| com.incall.apps.sdkservice | verify | speed | 41 s |
+| com.incall.apps.speechassistant | verify | speed | 8 s |
+| com.incall.SoaBridgeTransit | verify | **quicken**（只做了快速编译） | 21 s |
+
+磁盘代价：`/data` 5.5 GB → 5.8 GB（+300 MB），剩余 33 GB。
+
+**注意事项**：
+
+- AOT 只加速 Java/Kotlin 部分。地图引擎的 `MxRenderMain` / `Map-Logical-0` /
+  `GNaviMap-GL-0` 是 C++ native 线程，编译 DEX 对它们无效 —— 所以导航的 13 fps 不会变。
+- 编译结果在 `/data/dalvik-cache`，**跨重启保留**；会被应用更新覆盖，
+  或 `pm compile -m verify -f <pkg>` 撤销。
+- 编译后进程必须重启才会加载 AOT 代码（`am force-stop` 后让它自然重启）。
+- 想批量恢复原状：`pm compile -m verify -f <pkg>`。
+
+**"让进程重启"这一段有坑（实测）**：
+
+| 手段 | 结果 |
+|---|---|
+| `am force-stop <pkg>` | 对带 `android:persistent="true"` 的系统包（sdalauncher / sdkservice / dms / SoaBridgeTransit / sdamediaservice）**被静默忽略**，pid 不变，也不报错 |
+| `am crash <pkg>` | 对 `SoaBridgeTransit`、`dms`、`evs.appservice` 有效（pid 会变，无崩溃对话框）；对 `sdalauncher`、`sdkservice` 仍无效 |
+| `pm disable-user` → `pm enable` | 有效但侵入性大，仅对非持久包（如语音助手）建议使用 |
+| 什么都不做 | 持久化系统包会在**下次开机/休眠唤醒**时自然加载 AOT。最稳的方案 |
+
+本机实测：语音助手、navi.service、evs.appservice、SoaBridgeTransit、dms 已重新加载；
+sdkservice / sdalauncher / sdamediaservice 等持久包会在下次开机后生效。
