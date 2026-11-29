@@ -51,6 +51,19 @@ public class DefaultVehiclePlugin implements VehiclePlugin {
         worker = new Thread(this::loop, "q07-plugin");
         worker.start();
         Log.i(TAG, "plugin started");
+        // 打开我们自己的 App（壳只做数据桥）
+        new Thread(() -> {
+            try {
+                Thread.sleep(1200);
+                android.content.Intent i = new android.content.Intent();
+                i.setClassName("com.changan.acscenter", "com.lushu.q07car.MainActivity");
+                i.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+                host.getAppContext().startActivity(i);
+                Log.i(TAG, "launched com.changan.acscenter");
+            } catch (Throwable t) {
+                Log.e(TAG, "launch carapp failed", t);
+            }
+        }, "q07-launch").start();
     }
 
     @Override
