@@ -19,10 +19,10 @@ import java.io.File;
 import java.lang.reflect.Method;
 
 /**
- * Q07 数据页插件（示例 + 正式实现）。
+ * Q07 数据页插件。
  *
  * 数据：厂商 SOA HIDL（soa*.dex 与插件同目录）+ car service 属性。
- * 界面：直接往壳给的 container 里加 View，不占用悬浮窗、不会挡触摸。
+ * 界面：直接往壳给的 container 里加 View，不用悬浮窗、不会挡触摸。
  */
 public class Q07Plugin implements Plugin {
 
@@ -56,7 +56,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public String version() {
-        return "1.0";
+        return "1.1";
     }
 
     @Override
@@ -89,12 +89,18 @@ public class Q07Plugin implements Plugin {
         big.addView(tvGear);
         root.addView(big);
 
-        tvSoc = tv(ctx, "电量 --", 22, 0xFFB8C2D0, false); root.addView(tvSoc);
-        tvRange = tv(ctx, "续航 -- km", 22, 0xFFB8C2D0, false); root.addView(tvRange);
-        tvOdo = tv(ctx, "总里程 -- km", 22, 0xFFB8C2D0, false); root.addView(tvOdo);
-        tvPower = tv(ctx, "电池 -- V", 22, 0xFFB8C2D0, false); root.addView(tvPower);
-        tvMotor = tv(ctx, "增程器 -- rpm", 22, 0xFFB8C2D0, false); root.addView(tvMotor);
-        tvTurn = tv(ctx, "转向灯 --", 22, 0xFFB8C2D0, false); root.addView(tvTurn);
+        tvSoc = tv(ctx, "电量 --", 22, 0xFFB8C2D0, false);
+        root.addView(tvSoc);
+        tvRange = tv(ctx, "续航 -- km", 22, 0xFFB8C2D0, false);
+        root.addView(tvRange);
+        tvOdo = tv(ctx, "总里程 -- km", 22, 0xFFB8C2D0, false);
+        root.addView(tvOdo);
+        tvPower = tv(ctx, "电池 -- V", 22, 0xFFB8C2D0, false);
+        root.addView(tvPower);
+        tvMotor = tv(ctx, "增程器 -- rpm", 22, 0xFFB8C2D0, false);
+        root.addView(tvMotor);
+        tvTurn = tv(ctx, "转向灯 --", 22, 0xFFB8C2D0, false);
+        root.addView(tvTurn);
 
         running = true;
         worker = new Thread(this::loop, "q07-data");
@@ -138,7 +144,9 @@ public class Q07Plugin implements Plugin {
                 final int bus = val(ID_PDU_OPER, 8);
                 final int cur = val(ID_PDU_OPER, 15);
                 final int rpm = val(ID_ENG_THML, 8);
-                final int turn = val(ID_TURN_LI, 0) == 1 ? 1 : (val(ID_TURN_LI, 1) == 1 ? 2 : 0);
+                final int turnL = val(ID_TURN_LI, 0);
+                final int turnR = val(ID_TURN_LI, 1);
+                final int turn = turnL == 1 ? 1 : (turnR == 1 ? 2 : 0);
                 final int vcu = val(ID_VCU_STS, 0);
                 ui.post(() -> render(speed, gear, soc, range, odo, bcu, bus, cur, rpm, turn, vcu));
             } catch (Throwable t) {
@@ -191,7 +199,7 @@ public class Q07Plugin implements Plugin {
                 }
             }
             if (sb.length() == 0) {
-                ui.post(() -> tvStatus.setText("  ·  SOA dex 未找到"));
+                ui.post(() -> tvStatus.setText("  ·  插件 v" + version() + " · 无 SOA dex"));
                 return;
             }
             dalvik.system.DexClassLoader l = new dalvik.system.DexClassLoader(
@@ -221,7 +229,8 @@ public class Q07Plugin implements Plugin {
         tvRange.setText("续航 " + range + " km");
         tvOdo.setText("总里程 " + odo + " km");
         tvPower.setText("电池 " + bcu + " V  ·  母线 " + String.format("%.1f", bus / 10f)
-                + " V  ·  电流 " + cur + " A  ·  " + (vcu == 2 ? "充电中" : vcu == 3 ? "放电中" : "--"));
+                + " V  ·  电流 " + cur + " A  ·  "
+                + (vcu == 2 ? "充电中" : vcu == 3 ? "放电中" : "--"));
         tvMotor.setText("增程器 " + rpm + " rpm");
         tvTurn.setText(turn == 1 ? "转向灯 左 ◀" : turn == 2 ? "转向灯 右 ▶" : "转向灯 --");
     }

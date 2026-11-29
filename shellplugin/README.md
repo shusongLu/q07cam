@@ -45,11 +45,26 @@ adb shell "am start -n com.lushu.q07shell/.MainActivity"
 powershell -ExecutionPolicy Bypass -File .\shellplugin\build-plugin.ps1
 adb push shellplugin\out\plugin.dex /data/local/tmp/plugin.dex
 adb shell "cp /data/local/tmp/plugin.dex /storage/emulated/0/Android/data/com.lushu.q07shell/files/'
+adb shell "chmod 644 /storage/emulated/0/Android/data/com.lushu.q07shell/files/plugin.dex"
 adb shell "am broadcast -a com.lushu.q07shell.RELOAD"
 ```
 
 发完广播界面立刻换新版本，**不用退出、不用重启**。
 （壳在 `onResume` 时也会比对文件大小/时间戳，文件变了自动重载。）
+
+> **必须 `chmod 644`**：adb push 出来的文件属主是 shell、权限 660，
+> 应用通过 FUSE 读取会被 `EACCES` 拒绝（实测 Android 16 平板与车机一致）。
+> 644 之后壳会把插件复制到自己的内部目录再加载，之后就不再依赖外部权限。
+
+## 三·五、加载机制
+
+```
+外部目录 plugin.dex  ──复制──▶  内部 files/plugin-active.dex  ──DexClassLoader──▶  运行
+```
+
+- 复制发生在启动/重载时，比对 md5 量级（长度 + 修改时间），只在文件变化时复制；
+- 因此 ART 永远不直接 mmap 外部存储的文件，规避 FUSE 权限问题；
+- 插件坏了不影响壳：加载失败会显示错误原因和重推命令。
 
 ## 四、接口约定
 
