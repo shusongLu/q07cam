@@ -202,6 +202,19 @@ public class Q07RtspPlayer {
             rtpSock = new DatagramSocket(0);
             bindToNetwork(net, rtpSock);
             int rtpPort = rtpSock.getLocalPort();
+            // 默认 SO_RCVBUF 只有 224 KB，按 16 Mbps 码率算只能缓冲 ~140ms。
+            // 车机上导航/语音抢 CPU 时，收包线程晚跑 200ms 就会内核丢包，
+            // 丢包 → 残帧 → 解码器等下一个 IDR → 画面冻住 0.5~1 秒。
+            // 内核 rmem_max 是 16 MB，这里给 4 MB（约 2.4 秒缓冲）。
+            try {
+                rtpSock.setReceiveBufferSize(4 * 1024 * 1024);
+            } catch (Throwable t) {
+                Log.w(TAG, "setReceiveBufferSize 失败: " + t);
+            }
+            try {
+                Log.i(TAG, "RTP 接收缓冲 = " + rtpSock.getReceiveBufferSize() + " 字节");
+            } catch (Throwable ignored) {
+            }
             rtcpSock = new DatagramSocket(rtpPort + 1);
             bindToNetwork(net, rtcpSock);
             rtpSock.setSoTimeout(1000);
@@ -467,14 +480,30 @@ public class Q07RtspPlayer {
     /** 当前 RTP 时间戳（用来判断一帧结束）。 */
     private long curRtpTs;
 
+    // ---- 诊断：丢包 / 残帧 / 输入缓冲超时 ----
+    private int lastSeq = -1;
+    private boolean auBroken;
+    private long statGaps, statBroken, statInTimeout;
+    private long statAt;
+
     private void rtpLoop() {
         byte[] buf = new byte[65535];
+        statAt = System.currentTimeMillis();
         while (running) {
             try {
                 DatagramPacket p = new DatagramPacket(buf, buf.length);
                 rtpSock.receive(p);
                 lastRecvAt = System.currentTimeMillis();
                 onRtp(p.getData(), p.getLength());
+
+                long now = System.currentTimeMillis();
+                if (now - statAt >= 5000) {
+                    statAt = now;
+                    Log.i(TAG, "[camstat] frames=" + frameCount
+                            + " gaps=" + statGaps
+                            + " broken=" + statBroken
+                            + " inTimeout=" + statInTimeout);
+                }
             } catch (java.net.SocketTimeoutException e) {
                 // 正常
             } catch (Throwable t) {
@@ -488,6 +517,17 @@ public class Q07RtspPlayer {
         if (len < 12) return;
         int cc = data[0] & 0x0F;
         int headerLen = 12 + cc * 4;
+
+        // RTP 序列号：用来发现丢包。丢包会让当前访问单元残缺，
+        // 残帧喂给解码器轻则花屏、重则卡到下一个 IDR（表现为冻住 0.5~1 秒）。
+        int seq = ((data[2] & 0xFF) << 8) | (data[3] & 0xFF);
+        if (lastSeq >= 0 && seq != ((lastSeq + 1) & 0xFFFF)) {
+            statGaps++;
+            if (auLen > 0 || fuLen > 0) auBroken = true;
+            fuLen = 0;
+        }
+        lastSeq = seq;
+
         boolean marker = (data[1] & 0x80) != 0;
         long rtpTs = ((long) (data[4] & 0xff) << 24) | ((data[5] & 0xff) << 16)
                 | ((data[6] & 0xff) << 8) | (data[7] & 0xff);
@@ -601,12 +641,19 @@ public class Q07RtspPlayer {
     /** 一个 AU 收齐 → 交给解码器。 */
     private void submitAccessUnit() {
         if (auLen == 0) return;
+        if (auBroken) {
+            // 这一帧中间丢过包：拼出来是残帧，喂给解码器只会更糟，直接丢。
+            auBroken = false;
+            auLen = 0;
+            statBroken++;
+            return;
+        }
         try {
             ensureCodec();
             if (codec == null) { auLen = 0; return; }
 
             int idx = codec.dequeueInputBuffer(10000);
-            if (idx < 0) { auLen = 0; return; }
+            if (idx < 0) { auLen = 0; statInTimeout++; return; }
             ByteBuffer in = codec.getInputBuffer(idx);
             if (in == null) { auLen = 0; return; }
             in.clear();
