@@ -42,6 +42,8 @@ public class Q07Plugin implements Plugin {
     private Host host;
     private Object soa;
     private Method mGet, mVal;
+    private CameraOverlay camera;
+    private int lastTurn;
 
     private volatile boolean running;
     private Thread worker;
@@ -62,6 +64,7 @@ public class Q07Plugin implements Plugin {
     @Override
     public void onCreate(Context ctx, Host host, ViewGroup container) {
         this.host = host;
+        camera = new CameraOverlay(host.getContext());
         container.setBackgroundColor(0xFF0A0E13);
 
         LinearLayout root = new LinearLayout(ctx);
@@ -127,6 +130,8 @@ public class Q07Plugin implements Plugin {
         if (worker != null) worker.interrupt();
         worker = null;
         soa = null;
+        if (camera != null) camera.release();
+        camera = null;
     }
 
     // ---------------------------------------------------------------- 数据
@@ -233,6 +238,42 @@ public class Q07Plugin implements Plugin {
                 + (vcu == 2 ? "充电中" : vcu == 3 ? "放电中" : "--"));
         tvMotor.setText("增程器 " + rpm + " rpm");
         tvTurn.setText(turn == 1 ? "转向灯 左 ◀" : turn == 2 ? "转向灯 右 ▶" : "转向灯 --");
+
+        // 打灯 → 弹出侧摄像头画面；灭灯 → 收起
+        if (turn != lastTurn || cameraTestPending()) {
+            lastTurn = turn;
+            if (camera != null) {
+                int show = turn;
+                if (turn == 0 && cameraTestPending()) {
+                    show = CameraOverlay.SIDE_RIGHT;
+                    markCameraTested();
+                    ui.postDelayed(() -> {
+                        if (camera != null) camera.hide();
+                    }, 5000);
+                }
+                if (show == 0) {
+                    camera.hide();
+                } else {
+                    camera.show(show == 1 ? CameraOverlay.SIDE_LEFT : CameraOverlay.SIDE_RIGHT);
+                }
+            }
+        }
+    }
+
+    /** 测试钩子：插件目录下放 camera_test 文件，就弹一次右侧画面（验证悬浮窗权限用）。 */
+    private java.io.File testFile() {
+        return new java.io.File(host.pluginDir(), "camera_test");
+    }
+
+    private boolean cameraTestPending() {
+        return testFile().exists();
+    }
+
+    private void markCameraTested() {
+        try {
+            testFile().renameTo(new java.io.File(host.pluginDir(), "camera_test.done"));
+        } catch (Throwable ignored) {
+        }
     }
 
     private static String gearText(int g) {

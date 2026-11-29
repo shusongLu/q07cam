@@ -2,7 +2,9 @@ package com.lushu.q07shell;
 
 import android.content.Context;
 import android.util.Log;
+import android.view.View;
 import android.view.ViewGroup;
+import android.widget.FrameLayout;
 
 import com.lushu.q07shell.api.Host;
 import com.lushu.q07shell.api.Plugin;
@@ -12,13 +14,10 @@ import java.io.File;
 import dalvik.system.DexClassLoader;
 
 /**
- * 插件加载器。
+ * 插件加载器（单例）。
  *
- * 插件就是一个 dex 文件：<外部私有目录>/plugin.dex
- * 入口类固定 com.lushu.plugin.Q07Plugin，实现 com.lushu.q07shell.api.Plugin。
- *
- * 加载用 parent-first 的 DexClassLoader：插件里不需要带 API 类，
- * 运行时会用壳自己的那份，所以以后加字段不会出现两份类冲突。
+ * 生命周期由 ShellService 持有：进程常驻 → 插件常驻 → 打灯时能随时弹窗。
+ * 界面只是把插件自己的容器"挂"到 Activity 上，Activity 退出不影响插件运行。
  */
 public final class PluginManager {
 
@@ -27,17 +26,39 @@ public final class PluginManager {
     private static final String ENTRY = "com.lushu.plugin.Q07Plugin";
     private static final int API = 1;
 
+    private static volatile PluginManager instance;
+
     private final Context ctx;
-    private final ViewGroup container;
+    /** 插件往这里加 View，与 Activity 无关；attach 时整体挂到窗口上。 */
+    private final FrameLayout canvas;
 
     private Plugin plugin;
     private DexClassLoader loader;
     private String status = "未加载";
     private long loadedStamp = -1;
 
-    public PluginManager(Context ctx, ViewGroup container) {
-        this.ctx = ctx.getApplicationContext();
-        this.container = container;
+    private volatile com.lushu.q07shell.api.A11yListener a11yListener;
+    private volatile boolean a11yEnabled;
+
+    public static PluginManager get(Context ctx) {
+        PluginManager m = instance;
+        if (m == null) {
+            synchronized (PluginManager.class) {
+                m = instance;
+                if (m == null) {
+                    m = new PluginManager(ctx.getApplicationContext());
+                    instance = m;
+                }
+            }
+        }
+        return m;
+    }
+
+    private PluginManager(Context ctx) {
+        this.ctx = ctx;
+        this.canvas = new FrameLayout(ctx);
+        this.canvas.setLayoutParams(new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
     public String status() {
@@ -48,17 +69,55 @@ public final class PluginManager {
         return plugin;
     }
 
+    public FrameLayout canvas() {
+        return canvas;
+    }
+
+    /** 把插件界面挂到 Activity 上。 */
+    public void attach(ViewGroup host) {
+        ensureLoaded();
+        if (canvas.getParent() instanceof ViewGroup) {
+            ((ViewGroup) canvas.getParent()).removeView(canvas);
+        }
+        host.removeAllViews();
+        host.addView(canvas, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    /** Activity 退出时把界面摘下来，插件继续在后台跑。 */
+    public void detach() {
+        if (canvas.getParent() instanceof ViewGroup) {
+            ((ViewGroup) canvas.getParent()).removeView(canvas);
+        }
+    }
+
+    // ---------------------------------------------------------------- 无障碍转发
+
+    static void dispatchA11yEvent(int type, String pkg, String cls, String text) {
+        com.lushu.q07shell.api.A11yListener l = instance == null ? null : instance.a11yListener;
+        if (l == null) return;
+        try {
+            l.onAccessibilityEvent(type, pkg, cls, text);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void dispatchA11yState(boolean enabled) {
+        if (instance != null) instance.a11yEnabled = enabled;
+    }
+
+    // ---------------------------------------------------------------- 加载
+
     private File pluginFile() {
         File dir = ctx.getExternalFilesDir(null);
         return dir == null ? null : new File(dir, PLUGIN_NAME);
     }
 
     /**
-     * 把外部目录里的 plugin*.dex 全部同步到内部目录，返回可加载的完整 classpath。
+     * 把外部目录里的 plugin*.dex 同步到内部目录，返回完整 classpath。
      *
-     * - 为什么复制：ART 直接 mmap 外部存储（FUSE）会被 EACCES 拒，复制到内部再加载最稳；
-     * - 为什么支持多个 dex：以后插件超过 65535 个方法时需要 classes2.dex，
-     *   只要命名成 plugin2.dex / plugin3.dex 就能一起加载，不用改壳。
+     * - 复制到内部：ART 直接 mmap 外部存储（FUSE）会被 EACCES 拒；
+     * - 支持多个 dex：插件超过 65535 方法时命名成 plugin2.dex 即可，不用改壳。
      */
     private String syncAndBuildPath() {
         File extDir = ctx.getExternalFilesDir(null);
@@ -68,12 +127,8 @@ public final class PluginManager {
         java.util.List<File> sources = new java.util.ArrayList<>();
         if (extDir != null && extDir.isDirectory()) {
             File[] fs = extDir.listFiles((d, n) -> n.startsWith("plugin") && n.endsWith(".dex"));
-            if (fs != null) {
-                java.util.Arrays.sort(fs, java.util.Comparator.comparing(File::getName));
-                java.util.Collections.addAll(sources, fs);
-            }
+            if (fs != null) java.util.Collections.addAll(sources, fs);
         }
-        // 主 dex 必须排第一
         sources.sort((a, b) -> {
             boolean pa = a.getName().equals(PLUGIN_NAME), pb = b.getName().equals(PLUGIN_NAME);
             return pa == pb ? a.getName().compareTo(b.getName()) : (pa ? -1 : 1);
@@ -100,7 +155,6 @@ public final class PluginManager {
             }
         }
 
-        // 外部没有时，退回内部已有的（重启后仍然可用）
         if (cp.length() == 0) {
             File[] inner = innerDir.listFiles((d, n) -> n.startsWith("plugin") && n.endsWith(".dex"));
             if (inner != null) {
@@ -118,7 +172,6 @@ public final class PluginManager {
         return f == null || !f.exists() ? -1 : (f.length() * 31 + f.lastModified());
     }
 
-    /** 文件变了才重新加载，避免每次回到前台都重建界面。 */
     public void ensureLoaded() {
         long s = stamp(pluginFile());
         if (plugin != null && s == loadedStamp) return;
@@ -133,17 +186,10 @@ public final class PluginManager {
             showFallback();
             return;
         }
-        File f = new File(cp.split(File.pathSeparator)[0]);
-        if (!f.exists()) {
-            status = "未找到 plugin.dex";
-            showFallback();
-            return;
-        }
         try {
             File opt = new File(ctx.getCodeCacheDir(), "plugin-opt");
             if (!opt.exists()) opt.mkdirs();
-            loader = new DexClassLoader(cp, opt.getAbsolutePath(), null,
-                    ctx.getClassLoader());
+            loader = new DexClassLoader(cp, opt.getAbsolutePath(), null, ctx.getClassLoader());
             Object o = Class.forName(ENTRY, true, loader).getDeclaredConstructor().newInstance();
             if (!(o instanceof Plugin)) {
                 status = "入口类未实现 Plugin 接口";
@@ -158,10 +204,10 @@ public final class PluginManager {
                 showFallback();
                 return;
             }
-            container.removeAllViews();
-            p.onCreate(ctx, host, container);
+            canvas.removeAllViews();
+            p.onCreate(ctx, host, canvas);
             plugin = p;
-            loadedStamp = stamp(f);
+            loadedStamp = stamp(pluginFile());
             status = "插件 v" + p.version();
             Log.i(TAG, "plugin loaded: " + p.version());
         } catch (Throwable t) {
@@ -181,26 +227,44 @@ public final class PluginManager {
             }
             plugin = null;
         }
-        container.removeAllViews();
+        canvas.removeAllViews();
+    }
+
+    public void resume() {
+        if (plugin != null) {
+            try {
+                plugin.onResume();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public void pause() {
+        if (plugin != null) {
+            try {
+                plugin.onPause();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     // ---------------------------------------------------------------- fallback
 
     private void showFallback() {
-        container.removeAllViews();
+        canvas.removeAllViews();
         android.widget.LinearLayout box = new android.widget.LinearLayout(ctx);
         box.setOrientation(android.widget.LinearLayout.VERTICAL);
         box.setPadding(48, 48, 48, 48);
         box.setBackgroundColor(0xFF0B0F14);
 
         android.widget.TextView t = new android.widget.TextView(ctx);
-        t.setText("Q07 宿主\n\n" + status
+        t.setText("Q07 助手\n\n" + status
                 + "\n\n把 plugin.dex 推到：\n" + (pluginFile() == null ? "?" : pluginFile().getAbsolutePath())
                 + "\n然后：\n  adb shell am broadcast -a com.lushu.q07shell.RELOAD");
         t.setTextColor(0xFFB8C2D0);
         t.setTextSize(18);
         box.addView(t);
-        container.addView(box);
+        canvas.addView(box);
     }
 
     private final Host host = new Host() {
@@ -230,6 +294,35 @@ public final class PluginManager {
         public void requestReload() {
             android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
             h.post(PluginManager.this::reload);
+        }
+
+        @Override
+        public com.lushu.q07shell.api.A11y a11y() {
+            return a11y;
+        }
+    };
+
+    private final com.lushu.q07shell.api.A11y a11y = new com.lushu.q07shell.api.A11y() {
+        @Override
+        public boolean isEnabled() {
+            return A11yService.get() != null;
+        }
+
+        @Override
+        public void performGlobalAction(int action) {
+            A11yService s = A11yService.get();
+            if (s != null) s.performGlobalAction(action);
+        }
+
+        @Override
+        public String describeWindows() {
+            A11yService s = A11yService.get();
+            return s == null ? "无障碍未启用" : s.windows();
+        }
+
+        @Override
+        public void setListener(com.lushu.q07shell.api.A11yListener listener) {
+            PluginManager.this.a11yListener = listener;
         }
     };
 }

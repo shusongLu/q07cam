@@ -14,9 +14,16 @@
     <uses-permission android:name="android.car.permission.CONTROL_CAR_DOORS" />
     <uses-permission android:name="android.car.permission.CONTROL_CAR_WINDOWS" />
 
-    <!-- 宿主自身 -->
+    <!-- 用户要求的能力 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+
+    <!-- 常驻 + 开机自启 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application
         android:allowBackup="false"
@@ -37,11 +44,37 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".ShellService"
+            android:exported="false"
+            android:foregroundServiceType="mediaPlayback" />
+
+        <service
+            android:name=".A11yService"
+            android:exported="true"
+            android:label="Q07 助手"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/a11y_config" />
+        </service>
+
         <receiver
             android:name=".ReloadReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="com.lushu.q07shell.RELOAD" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
     </application>

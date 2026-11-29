@@ -12,4 +12,7 @@ public interface Host {
     void toast(String msg);
 
     void requestReload();
+
+    /** 无障碍能力（服务由壳声明并提供）。 */
+    A11y a11y();
 }

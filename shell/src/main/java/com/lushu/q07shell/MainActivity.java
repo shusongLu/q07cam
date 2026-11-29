@@ -5,9 +5,8 @@ import android.os.Bundle;
 import android.widget.FrameLayout;
 
 /**
- * 宿主页面：只做容器 + 插件生命周期转发。
- *
- * 所有界面和业务都在插件里，这里保持最小、稳定，尽量不再改。
+ * 宿主页面：只负责把插件的界面挂上/摘下。
+ * 插件本体由 ShellService 持有，Activity 退出后它继续在后台运行。
  */
 public class MainActivity extends Activity {
 
@@ -28,12 +27,9 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         container = new FrameLayout(this);
         setContentView(container);
-        plugins = new PluginManager(this, container);
-        plugins.ensureLoaded();
-        if (getIntent() != null && getIntent().getBooleanExtra("reload", false)) {
-            plugins.reload();
-            getIntent().removeExtra("reload");
-        }
+        plugins = PluginManager.get(this);
+        plugins.attach(container);
+        ShellService.start(this);
     }
 
     @Override
@@ -42,30 +38,20 @@ public class MainActivity extends Activity {
         current = this;
         if (plugins != null) {
             plugins.ensureLoaded();
-            if (plugins.plugin() != null) {
-                try {
-                    plugins.plugin().onResume();
-                } catch (Throwable ignored) {
-                }
-            }
+            plugins.resume();
         }
     }
 
     @Override
     protected void onPause() {
-        if (plugins != null && plugins.plugin() != null) {
-            try {
-                plugins.plugin().onPause();
-            } catch (Throwable ignored) {
-            }
-        }
+        if (plugins != null) plugins.pause();
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
         if (current == this) current = null;
-        if (plugins != null) plugins.destroy();
+        if (plugins != null) plugins.detach();
         super.onDestroy();
     }
 }
