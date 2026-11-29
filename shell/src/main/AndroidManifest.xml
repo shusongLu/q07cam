@@ -82,6 +82,16 @@
                 android:resource="@xml/a11y_config" />
         </service>
 
+        <service
+            android:name=".NotificationRelay"
+            android:exported="true"
+            android:label="Q07 助手"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name=".ReloadReceiver"
             android:exported="true">

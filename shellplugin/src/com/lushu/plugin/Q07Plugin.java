@@ -49,7 +49,7 @@ public class Q07Plugin implements Plugin {
     private Thread worker;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
-    private TextView tvStatus, tvSpeed, tvGear, tvSoc, tvRange, tvOdo, tvPower, tvMotor, tvTurn;
+    private TextView tvStatus, tvSpeed, tvGear, tvSoc, tvRange, tvOdo, tvPower, tvMotor, tvTurn, tvMusic;
 
     @Override
     public int apiVersion() {
@@ -104,6 +104,30 @@ public class Q07Plugin implements Plugin {
         root.addView(tvMotor);
         tvTurn = tv(ctx, "转向灯 --", 22, 0xFFB8C2D0, false);
         root.addView(tvTurn);
+
+        tvMusic = tv(ctx, "♪ --", 20, 0xFF7FD1A0, false);
+        root.addView(tvMusic);
+
+        // 媒体/歌词：壳的通知监听转发过来
+        try {
+            host.notifications().setListener((pkg, nTitle, nText, nBig, nSub,
+                                              mTitle, artist, album, lyric,
+                                              playing, pos, dur) -> {
+                String line;
+                if (mTitle != null) {
+                    line = (playing ? "▶ " : "⏸ ") + mTitle + (artist != null ? " - " + artist : "");
+                } else if (nBig != null || nText != null) {
+                    line = (nTitle != null ? nTitle + " · " : "") + (nBig != null ? nBig : nText);
+                } else {
+                    return;
+                }
+                final String show = line.length() > 80 ? line.substring(0, 80) + "…" : line;
+                ui.post(() -> tvMusic.setText("♪ " + show));
+                Log.i(TAG, "notify[" + pkg + "] " + line);
+            });
+        } catch (Throwable t) {
+            Log.w(TAG, "setListener: " + t);
+        }
 
         running = true;
         worker = new Thread(this::loop, "q07-data");

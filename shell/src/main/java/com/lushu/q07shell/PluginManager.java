@@ -308,6 +308,45 @@ public final class PluginManager {
         public com.lushu.q07shell.api.Shell shell() {
             return shell;
         }
+
+        @Override
+        public com.lushu.q07shell.api.Notify notifications() {
+            return notify;
+        }
+    };
+
+    // ---------------------------------------------------------------- 通知转发
+
+    private volatile com.lushu.q07shell.api.NotifyListener notifyListener;
+    private volatile boolean notifyEnabled;
+
+    static void dispatchNotification(String pkg, String title, String text, String big, String sub,
+                                     String mediaTitle, String artist, String album, String lyric,
+                                     boolean playing, long pos, long dur) {
+        PluginManager m = instance;
+        com.lushu.q07shell.api.NotifyListener l = m == null ? null : m.notifyListener;
+        if (l == null) return;
+        try {
+            l.onNotification(pkg, title, text, big, sub, mediaTitle, artist, album, lyric,
+                    playing, pos, dur);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    static void dispatchNotifyState(boolean enabled) {
+        if (instance != null) instance.notifyEnabled = enabled;
+    }
+
+    private final com.lushu.q07shell.api.Notify notify = new com.lushu.q07shell.api.Notify() {
+        @Override
+        public boolean isEnabled() {
+            return notifyEnabled;
+        }
+
+        @Override
+        public void setListener(com.lushu.q07shell.api.NotifyListener listener) {
+            PluginManager.this.notifyListener = listener;
+        }
     };
 
     // ---------------------------------------------------------------- 本地 ADB

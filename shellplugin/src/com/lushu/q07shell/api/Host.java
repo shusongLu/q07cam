@@ -18,4 +18,7 @@ public interface Host {
 
     /** 本地 ADB（shell 身份），不需要电脑。 */
     Shell shell();
+
+    /** 通知/媒体（歌词、曲名）能力。 */
+    Notify notifications();
 }
