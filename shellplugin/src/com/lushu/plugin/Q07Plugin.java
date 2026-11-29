@@ -50,6 +50,10 @@ public class Q07Plugin implements Plugin {
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private TextView tvStatus, tvSpeed, tvGear, tvSoc, tvRange, tvOdo, tvPower, tvMotor, tvTurn, tvMusic;
+    private android.media.session.MediaSessionManager msm;
+    private final android.content.ComponentName listenerCn =
+            new android.content.ComponentName("com.lushu.q07shell", "com.lushu.q07shell.NotificationRelay");
+    private String lastLyric = "";
 
     @Override
     public int apiVersion() {
@@ -173,9 +177,11 @@ public class Q07Plugin implements Plugin {
     // ---------------------------------------------------------------- 数据
 
     private void loop() {
+        int tick = 0;
         while (running) {
             try {
                 if (soa == null) initSoa();
+                pollMedia();
                 final int speed = val(ID_VEH_SPD, 0) / 10;
                 final int gear = val(ID_GEAR_POSN, 0);
                 final int soc = val(ID_PT_LAMP, 25);
@@ -224,6 +230,93 @@ public class Q07Plugin implements Plugin {
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    // ---------------------------------------------------------------- 媒体会话
+
+    private boolean dumpedExtras;
+    private boolean loggedSessions;
+    private String lyricKey = "";
+    private volatile java.util.List<Lyrics.Line> lyricLines;
+    private volatile long curPosMs;
+
+    private void pollMedia() {
+        try {
+            if (msm == null) {
+                msm = (android.media.session.MediaSessionManager)
+                        host.getContext().getSystemService(Context.MEDIA_SESSION_SERVICE);
+            }
+            if (msm == null) return;
+            java.util.List<android.media.session.MediaController> list = msm.getActiveSessions(listenerCn);
+            if (list == null) return;
+            if (!loggedSessions) {
+                loggedSessions = true;
+                Log.i(TAG, "pollMedia sessions=" + list.size());
+                for (android.media.session.MediaController c : list) {
+                    android.media.session.PlaybackState s = c.getPlaybackState();
+                    Log.i(TAG, "  session pkg=" + c.getPackageName() + " state=" + (s == null ? -1 : s.getState()));
+                }
+            }
+            for (android.media.session.MediaController c : list) {
+                android.media.session.PlaybackState ps = c.getPlaybackState();
+                if (ps == null || ps.getState() != android.media.session.PlaybackState.STATE_PLAYING) continue;
+
+                android.media.MediaMetadata md = c.getMetadata();
+                String title = md == null ? null : md.getString(android.media.MediaMetadata.METADATA_KEY_TITLE);
+                String artist = md == null ? null : md.getString(android.media.MediaMetadata.METADATA_KEY_ARTIST);
+                String lyric = md == null ? null : md.getString("android.media.metadata.LYRIC");
+
+                android.os.Bundle ex = ps.getExtras();
+                if (!dumpedExtras && ex != null) {
+                    dumpedExtras = true;
+                    Log.i(TAG, "media extras keys=" + ex.keySet());
+                    for (String k : ex.keySet()) {
+                        Object v = ex.get(k);
+                        Log.i(TAG, "  extras[" + k + "]=" + (v == null ? "null" : v.toString()));
+                    }
+                }
+                if (lyric == null && ex != null) {
+                    for (String k : ex.keySet()) {
+                        String lk = k.toLowerCase();
+                        if (lk.contains("lyric") || lk.contains("lrc")) {
+                            Object v = ex.get(k);
+                            if (v != null) {
+                                lyric = v.toString();
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                final String line = (title == null ? "" : (artist == null ? title : title + " - " + artist));
+
+                // 播放进度：用 PlaybackState 的更新时间推算，避免 position 不刷新
+                long pos = ps.getPosition();
+                long base = ps.getLastPositionUpdateTime();
+                if (ps.getState() == android.media.session.PlaybackState.STATE_PLAYING && base > 0) {
+                    long delta = android.os.SystemClock.elapsedRealtime() - base;
+                    if (delta > 0 && delta < 3600_000) pos += (long) (delta * ps.getPlaybackSpeed());
+                }
+                curPosMs = pos;
+
+                // 换歌就重新抓歌词（子线程）
+                final String key = (title == null ? "" : title) + "|" + (artist == null ? "" : artist);
+                if (!key.equals(lyricKey)) {
+                    lyricKey = key;
+                    lyricLines = null;
+                    final String t2 = title, a2 = artist;
+                    new Thread(() -> lyricLines = Lyrics.fetch(t2, a2), "q07-lyric").start();
+                }
+
+                final String ly = Lyrics.lineAt(lyricLines, pos);
+                if (!line.isEmpty() || ly != null) {
+                    ui.post(() -> tvMusic.setText("♪ " + line + (ly == null ? "" : "    |    " + ly)));
+                }
+                return;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "pollMedia: " + t);
+        }
     }
 
     private void initSoa() {
