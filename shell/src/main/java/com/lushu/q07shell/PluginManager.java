@@ -10,6 +10,8 @@ import com.lushu.q07shell.api.Host;
 import com.lushu.q07shell.api.Plugin;
 
 import java.io.File;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 
 import dalvik.system.DexClassLoader;
 
@@ -27,6 +29,7 @@ public final class PluginManager {
     private static final int API = 1;
 
     private static volatile PluginManager instance;
+    private static volatile KeyPair adbKeys;
 
     private final Context ctx;
     /** 插件往这里加 View，与 Activity 无关；attach 时整体挂到窗口上。 */
@@ -299,6 +302,99 @@ public final class PluginManager {
         @Override
         public com.lushu.q07shell.api.A11y a11y() {
             return a11y;
+        }
+
+        @Override
+        public com.lushu.q07shell.api.Shell shell() {
+            return shell;
+        }
+    };
+
+    // ---------------------------------------------------------------- 本地 ADB
+
+    private LocalAdb localAdb;
+
+    private LocalAdb adb() {
+        if (localAdb == null) {
+            java.util.List<Integer> ports = new java.util.ArrayList<>();
+            ports.add(5555);
+            ports.add(5556);
+            ports.add(5557);
+            localAdb = new LocalAdb(adbKeys(ctx), ports);
+        }
+        return localAdb;
+    }
+
+    /** 生成/复用本机的 adb 私钥，第一次连接时车机会弹"允许调试"。 */
+    private static synchronized KeyPair adbKeys(Context ctx) {
+        if (adbKeys != null) return adbKeys;
+        java.io.File pubF = new java.io.File(ctx.getFilesDir(), "adbkey.pub");
+        java.io.File privF = new java.io.File(ctx.getFilesDir(), "adbkey.pk8");
+        try {
+            if (privF.exists() && pubF.exists()) {
+                byte[] priv = android.util.Base64.decode(readAll(privF), android.util.Base64.NO_WRAP);
+                byte[] pub = android.util.Base64.decode(readAll(pubF), android.util.Base64.NO_WRAP);
+                java.security.KeyFactory kf = java.security.KeyFactory.getInstance("RSA");
+                java.security.PrivateKey pk = kf.generatePrivate(new java.security.spec.PKCS8EncodedKeySpec(priv));
+                java.security.PublicKey pu = kf.generatePublic(new java.security.spec.X509EncodedKeySpec(pub));
+                adbKeys = new KeyPair(pu, pk);
+                return adbKeys;
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "load adb key failed: " + t);
+        }
+        try {
+            KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+            kpg.initialize(2048);
+            KeyPair kp = kpg.generateKeyPair();
+            write(privF, android.util.Base64.encodeToString(kp.getPrivate().getEncoded(), android.util.Base64.NO_WRAP));
+            write(pubF, android.util.Base64.encodeToString(kp.getPublic().getEncoded(), android.util.Base64.NO_WRAP));
+            adbKeys = kp;
+            Log.i(TAG, "adb key generated");
+        } catch (Throwable t) {
+            Log.e(TAG, "generate adb key failed", t);
+        }
+        return adbKeys;
+    }
+
+    private static String readAll(java.io.File f) throws Exception {
+        java.io.FileInputStream in = new java.io.FileInputStream(f);
+        byte[] b = new byte[(int) f.length()];
+        int off = 0;
+        while (off < b.length) {
+            int r = in.read(b, off, b.length - off);
+            if (r < 0) break;
+            off += r;
+        }
+        in.close();
+        return new String(b, "UTF-8");
+    }
+
+    private static void write(java.io.File f, String s) throws Exception {
+        java.io.FileOutputStream out = new java.io.FileOutputStream(f);
+        out.write(s.getBytes("UTF-8"));
+        out.close();
+    }
+
+    private final com.lushu.q07shell.api.Shell shell = new com.lushu.q07shell.api.Shell() {
+        @Override
+        public boolean isReady() {
+            return localAdb != null && localAdb.isConnected();
+        }
+
+        @Override
+        public boolean connect() {
+            return adb().connect();
+        }
+
+        @Override
+        public String exec(String command) {
+            return adb().exec(command);
+        }
+
+        @Override
+        public String lastError() {
+            return localAdb == null ? "未初始化" : localAdb.lastError();
         }
     };
 

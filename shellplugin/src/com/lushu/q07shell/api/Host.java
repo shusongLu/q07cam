@@ -15,4 +15,7 @@ public interface Host {
 
     /** 无障碍能力（服务由壳声明并提供）。 */
     A11y a11y();
+
+    /** 本地 ADB（shell 身份），不需要电脑。 */
+    Shell shell();
 }

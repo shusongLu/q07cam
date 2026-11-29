@@ -108,6 +108,18 @@ public class Q07Plugin implements Plugin {
         running = true;
         worker = new Thread(this::loop, "q07-data");
         worker.start();
+
+        // 测试钩子：放 shell_test 文件就执行一次 id，验证本地 ADB
+        if (new java.io.File(host.pluginDir(), "shell_test").exists()) {
+            new java.io.File(host.pluginDir(), "shell_test").renameTo(
+                    new java.io.File(host.pluginDir(), "shell_test.done"));
+            new Thread(() -> {
+                String r = host.shell().exec("id");
+                Log.i(TAG, "shell id => " + r);
+                ui.post(() -> tvStatus.setText("  ·  shell: " + r.trim()));
+            }, "q07-shell-test").start();
+        }
+
         Log.i(TAG, "plugin created");
     }
 
