@@ -20,6 +20,7 @@
 
     <application
         android:allowBackup="false"
+        android:icon="@drawable/ic_q07"
         android:label="Q07"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
