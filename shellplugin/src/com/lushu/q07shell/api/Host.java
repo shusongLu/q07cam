@@ -1,0 +1,15 @@
+package com.lushu.q07shell.api;
+
+import android.content.Context;
+
+public interface Host {
+    Context getContext();
+
+    String pluginDir();
+
+    void log(String msg);
+
+    void toast(String msg);
+
+    void requestReload();
+}
