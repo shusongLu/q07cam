@@ -69,23 +69,27 @@ public class CameraOverlay {
         });
     }
 
-    private void startPlayer(int side) {
+    private void startPlayer(final int side) {
         if (!surfaceReady) return;
-        try {
-            if (player != null) {
-                try {
-                    player.stop();
-                } catch (Throwable ignored) {
+        // RTSP 握手是网络操作，必须离开主线程
+        new Thread(() -> {
+            try {
+                if (player != null) {
+                    try {
+                        player.stop();
+                    } catch (Throwable ignored) {
+                    }
+                    player = null;
                 }
-                player = null;
+                String url = side == SIDE_LEFT ? URL_LEFT : URL_RIGHT;
+                Q07RtspPlayer p = new Q07RtspPlayer(ctx, url);
+                player = p;
+                p.start(surface.getHolder().getSurface());
+                Log.i(TAG, "camera start side=" + side);
+            } catch (Throwable t) {
+                Log.e(TAG, "startPlayer", t);
             }
-            String url = side == SIDE_LEFT ? URL_LEFT : URL_RIGHT;
-            player = new Q07RtspPlayer(ctx, url);
-            player.start(surface.getHolder().getSurface());
-            Log.i(TAG, "camera start side=" + side);
-        } catch (Throwable t) {
-            Log.e(TAG, "startPlayer", t);
-        }
+        }, "q07-cam-start").start();
     }
 
     public void show(int side) {
