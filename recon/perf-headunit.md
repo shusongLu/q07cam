@@ -337,3 +337,21 @@ GPU   : governor=performance, min=max=800 MHz
 **不要碰**：`/vendor/bin/se-power` —— 它是给 `/dev/rpmsg_ctrl2` 开 MCU 通道的工具（内部还会调
 `/system/bin/reboot`），没有帮助参数，执行后会把 shell 挂住。我们试探过一次，已确认无残留、
 属性未变、系统正常。
+
+### 补充排查（同日）：图层与常驻进程
+
+- 导航 HMI 有 **两个同尺寸 SurfaceView（#0 / #1，各 1864×1296）** 交替出帧，
+  任一时刻只有一个是活的（一次测到 #0=14.5、#1=15.9，另一次 #0=0、#1=15.9）。
+  → 不是"同一张地图画两遍"，但也说明**固定图层名测 fps 会得到 0**，
+  长采样必须两个都盯，或者按"时间戳最新"自动选。
+- `SurfaceView - AvmAppWindow#0`（360 环视）只在环视打开时出现。
+- `com.incall.apps.sdalauncher:vpa`（6.8%）= `model_vpa.vpa.RemoteService`，桌面常驻的
+  语音/助手页进程，非独立包，无法单独停用。
+- `com.changan.aiassist`、`com.incall.apps.wumaikge` 进程存在但各 <1%。
+- 当前 30 秒窗口的 CPU 归属（单核 %）：导航 83、soabridge 33、sdkservice 30（+4.2 service3）、
+  DMS 30（+2.7 event_tracking）、语音 29、g2d 14、caevsserver 11、audio 10、SF 10、
+  evs.appservice 9.5、media.codec 8.1、composer 7.6、adasService 7.6、SoaBridgeTransit 7.4、
+  vpa 6.8、**我们 6.2**、sdamediaservice 6.0、launcher 5.8、system_server 5.0。
+
+除语音外，其余每一项都对应一个在用的功能或安全项（DMS 疲劳监测、EVS 环视、ADAS、信号桥），
+**应用层没有可砍的余量**。
