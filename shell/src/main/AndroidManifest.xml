@@ -30,11 +30,26 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
+    <!-- 防杀 / 前台应用判断 / 查包 -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+
+    <queries>
+        <package android:name="com.incall.apps.navi" />
+        <package android:name="com.incall.apps.navi.service" />
+        <package android:name="com.incall.apps.sdamedia.onlinemusic" />
+        <package android:name="com.changan.acscenter" />
+    </queries>
+
     <application
         android:allowBackup="false"
         android:icon="@drawable/ic_q07"
         android:label="Q07 助手"
+        android:largeHeap="true"
         android:supportsRtl="true"
+        android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
         <activity
