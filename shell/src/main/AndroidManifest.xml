@@ -46,6 +46,11 @@
     <uses-permission android:name="android.permission.DEVICE_POWER" />
     <uses-permission android:name="android.permission.DISABLE_KEYGUARD" />
 
+    <!-- 内置日志/诊断（签名级） -->
+    <uses-permission android:name="android.permission.READ_LOGS" />
+    <uses-permission android:name="android.permission.DUMP" />
+    <uses-permission android:name="android.permission.BATTERY_STATS" />
+
     <queries>
         <package android:name="com.incall.apps.navi" />
         <package android:name="com.incall.apps.navi.service" />
