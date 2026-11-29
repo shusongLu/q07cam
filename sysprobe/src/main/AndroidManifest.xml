@@ -1,8 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools"
-    package="com.lushu.q07sysprobe"
-    android:sharedUserId="android.uid.system">
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- 车辆属性 / 能量 / 车身 -->
     <uses-permission android:name="android.car.permission.CAR_POWERTRAIN" />
