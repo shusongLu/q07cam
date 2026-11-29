@@ -44,13 +44,20 @@ adb shell "am start -n com.lushu.q07shell/.MainActivity"
 ```bash
 powershell -ExecutionPolicy Bypass -File .\shellplugin\build-plugin.ps1
 adb push shellplugin\out\plugin.dex /data/local/tmp/plugin.dex
-adb shell "cp /data/local/tmp/plugin.dex /storage/emulated/0/Android/data/com.lushu.q07shell/files/'
+adb shell "cp /data/local/tmp/plugin.dex /storage/emulated/0/Android/data/com.lushu.q07shell/files/"
 adb shell "chmod 644 /storage/emulated/0/Android/data/com.lushu.q07shell/files/plugin.dex"
-adb shell "am broadcast -a com.lushu.q07shell.RELOAD"
 ```
 
-发完广播界面立刻换新版本，**不用退出、不用重启**。
-（壳在 `onResume` 时也会比对文件大小/时间戳，文件变了自动重载。）
+然后**把应用切到后台再切回来**（或重新点图标）即可生效 —— 壳在 `onResume` 时比对文件
+长度+修改时间，发现变化就自动重载，实测日志会打印 `plugin loaded: <新版本>`。
+
+> 应用正在前台时，也可以直接发广播立即刷新：
+> `adb shell am broadcast -a com.lushu.q07shell.RELOAD`
+> （应用在后台时，Android 10+ 禁止广播拉起界面，所以这一步只在前台有效。）
+
+> **必须 `chmod 644`**：adb push 出来的文件属主是 shell、权限 660，
+> 应用通过 FUSE 读取会被 `EACCES` 拒绝（实测 Android 16 平板与车机一致）。
+> 644 之后壳会把插件复制到自己的内部目录再加载，之后就不再依赖外部权限。
 
 > **必须 `chmod 644`**：adb push 出来的文件属主是 shell、权限 660，
 > 应用通过 FUSE 读取会被 `EACCES` 拒绝（实测 Android 16 平板与车机一致）。

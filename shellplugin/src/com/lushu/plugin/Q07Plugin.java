@@ -56,7 +56,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public String version() {
-        return "1.1";
+        return "1.2";
     }
 
     @Override

@@ -30,6 +30,10 @@ public class MainActivity extends Activity {
         setContentView(container);
         plugins = new PluginManager(this, container);
         plugins.ensureLoaded();
+        if (getIntent() != null && getIntent().getBooleanExtra("reload", false)) {
+            plugins.reload();
+            getIntent().removeExtra("reload");
+        }
     }
 
     @Override
