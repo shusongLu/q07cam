@@ -231,3 +231,109 @@ android.hardware.audio.service (pid 404) ── 26,893 次/秒 = 内核总量 91
 ```
 
 **同一批厂商应用，一个不少** —— 重置并不会让车机变快，只是把"我们 App"这一项清零了。
+
+---
+
+## 导航卡顿与"整机性能开关"排查（2026-11-29）
+
+设备：`192.168.137.210:5555`，固件 `SWC.04.0125`，6 核（4×2.3 GHz + 2×1.8 GHz）。
+触发条件：用户开导航模拟日常驾驶，滑动地图、看 SR 页都卡。
+
+### 一句话结论
+
+**整机已在最高性能档，不存在"再加速"的开关；导航 12–14 fps 是引擎自己的输出上限，
+不是被抢 CPU，也不是频率不够。** 应用层能做的只剩体感微调。
+
+### 15 分钟连续采样（180 个点，每 5 秒一个）
+
+| 指标 | 平均 | 峰值 |
+|---|---|---|
+| 单核占用（6 核均） | 67.8% | 99% |
+| PSI cpu some avg10 | 36.8% | 80.5%（74/180 个窗口 >40%） |
+| navi.service | 86.9% | 196% |
+| speechassistant | 45.7% | 222%（进程重启那一刻） |
+| 我们 | 10.1% | 44%（打灯解码时） |
+| surfaceflinger | 16.8% | 58% |
+| 温度 | 36.5 °C | 38.7 °C（无降频） |
+| UDP RcvbufErrors | +220 / 15 分钟（≈0.24/s） | — |
+
+同一时段我们摄像头的 `[camstat]`：**71,496 帧，gaps=0 broken=0 inTimeout=0**。
+
+> 采样脚本的坑：`dumpsys SurfaceFlinger --latency` 只能盯一个图层名，
+> 用户切到 SR 页后画面换到 `SurfaceView ...#2`，#0 就再不出帧，
+> 统计里会出现一片 `0 fps` —— 那是量具的问题，不是画面停了。
+> 同时 `logcat` 环形缓冲只有 10 MiB，被 ~1265 行/秒的日志 5 秒冲一遍，
+> 跑长采样必须在结束时立刻抓日志，否则 camstat 会被冲掉。
+
+### 关键实验一：停语音能不能救地图（不能）
+
+| 组 | 地图 fps（8 秒窗口） |
+|---|---|
+| A 语音在跑 | 12.4 / 11.4 / 13.8（均 12.5） |
+| B `pm disable-user` 停语音 60 秒 | 12.5 / 13.4 / 14.0 / 13.9 / 14.2（均 13.6） |
+| C 恢复语音 | 11.6 / 13.2 / 14.5（均 13.1） |
+
+省出 ~0.5 核，地图**一帧都没多**，引擎 CPU 也没涨（90–125%）。
+→ 之前"MxRenderMain 85% 时间处于 R 状态 = 排队等核"的判断**被推翻**：
+R 只代表就绪，自旋轮询的线程永远是就绪的。它是**忙等**，不是被饿。
+
+顺带：`am force-stop` 对语音无效（3 秒内自动重启），`kill -STOP` 被 DAC 拒绝，
+只有 `pm disable-user --user 0` 能真停住，`pm enable` + `am start-foreground-service`
+可完整恢复且不影响无障碍列表。
+
+### 关键实验二：整机性能开关（有，但没用）
+
+```
+dumpsys android.hardware.power.IPower/default
+  isPowerPerfSupported = false
+  isFixPerfmodeSupported = true
+```
+
+唯一可写的开关是 `cmd power set-fixed-performance-mode-enabled true|false`（shell 有权限）：
+
+| 阶段 | 地图 fps | 导航 CPU | 6 核均占用 |
+|---|---|---|---|
+| A 关（现状） | 14.1 / 13.4 | 99% | 75% |
+| B 开 | 14.9 / 13.8 | 105–108% | 75% |
+| C 关回 | 14.1 / 14.0 | 107–114% | 75% |
+
+原因：频率早已钉死在最高。
+
+```
+cpu0–3: governor=performance, cur=2300 MHz, 可用最高 2300 MHz
+cpu4–5: 无 governor,        cur=1800 MHz, 可用最高 1800 MHz
+GPU   : governor=performance, min=max=800 MHz
+```
+
+### 静态分析（REA / JADX）看到的东西
+
+| APK | 发现 |
+|---|---|
+| NaviService.apk（297 MB） | 内嵌高德 GBL 地图引擎；`RenderFpsConstants` 定义按场景的固定帧率常量（NORMAL/NAVI/GESTURE/ANIMATION/WATERWAVE）；`MapPerformanceCost` = HIGH/MEDIUM/LOW |
+| NaviHMI.apk（59 MB） | `PerformanceMode` = `PERFORMANCE_PRIORITY` / `EXPERIENCE_FIRST`；但 `PerformanceModeKt` 在 `hmi.debug.constant` 包里，是 **调试功能** |
+| SpeechAssistant.apk（151 MB） | 讯飞原生栈：唤醒 `libw_ivw*`、识别 `libw_esr*`、ONNX 15 MB、MNN 3.5 MB、TTS `libxtts` 25 MB；`recorder_thread` 只是把音频递进去的 Java 线程，无可调参数 |
+
+`MapPerformanceCost` / `RenderFpsConstants` 的常量都被编译期内联（`trace_android_references` 返回 0），
+改不了；也没有任何 `Settings.*` 键暴露给外部。
+
+### 日志排查（无效，但记下来）
+
+- 全机日志量 **~1265 行/秒**，其中 navi.service 545、soabridge 276、caevsserver 60、SoaBridgeTransit 51、我们 29（全是 SDK 的 `SoaBridgeAPI` 日志）。
+- `persist.edc.*.log`（brain/bussisness/evs/hmi/map/speech）被 NaviHMI、SpeechAssistant 等十几个包读取，**但全设为 0 后日志量 1188 → 1204 行/秒，毫无变化**，不是总闸。
+- `log.tag.Navigation=ERROR` 对导航无效（519 → 484 行/秒），其日志不走 `isLoggable`。
+- 唯一有效的一条：`edcdiagnoseserver` 因缺 `libasf_softdiagcenter-user.so` **每 5 秒崩溃重启一次**（pid 一直在变）。
+  `setprop ctl.stop edcdiagnoseserver` 后稳定为 `stopped`，不会自动拉起；恢复用 `setprop ctl.start edcdiagnoseserver`。
+
+### 可行动项（2026-11-29 复核）
+
+| # | 动作 | 收益 | 代价 | 状态 |
+|---|---|---|---|---|
+| 1 | `settings put global window_animation_scale 0.5` / `transition_animation_scale 0.5` | 过渡动画少渲染一半帧，**手感更跟手** | 无，可逆 | 建议 |
+| 2 | `pm disable-user --user 0 com.incall.apps.speechassistant` | 省 0.4–0.6 核（整机 ~8%） | 失去"你好小安"、语音控车；**对地图 fps 无效** | 可选 |
+| 3 | 关掉我们的侧摄像头预连 | 省 ~0.15 核 | 打灯弹窗慢 1–2 秒 | 不建议 |
+| 4 | `ctl.stop edcdiagnoseserver` | 消掉每 5 秒一次崩溃重启 | 无（该服务本来就起不来） | 本次已停 |
+| 5 | 清 `data-collect` 2 GB 日志 | 只省磁盘 | 无 | 可选 |
+
+**不要碰**：`/vendor/bin/se-power` —— 它是给 `/dev/rpmsg_ctrl2` 开 MCU 通道的工具（内部还会调
+`/system/bin/reboot`），没有帮助参数，执行后会把 shell 挂住。我们试探过一次，已确认无残留、
+属性未变、系统正常。
