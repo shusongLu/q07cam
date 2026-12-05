@@ -36,9 +36,18 @@ public class NotifyRelay extends NotificationListenerService {
             public void onReceive(Context c, Intent i) {
                 String a = i == null ? null : i.getAction();
                 if (Intent.ACTION_SCREEN_ON.equals(a)
-                        || Intent.ACTION_USER_PRESENT.equals(a)) {
+                        || Intent.ACTION_USER_PRESENT.equals(a)
+                        || "com.lushu.q07car.WAKE".equals(a)) {
                     Log.i(TAG, "listener: " + a + " → ensure OverlayService");
                     ensureOverlay();
+                } else if ("com.lushu.q07car.TEST_OFF".equals(a)) {
+                    OverlayService svc = OverlayService.instance;
+                    Log.i(TAG, "listener: TEST_OFF svc=" + (svc != null));
+                    if (svc != null) svc.debugScreenOff();
+                } else if ("com.lushu.q07car.TEST_ON".equals(a)) {
+                    OverlayService svc = OverlayService.instance;
+                    Log.i(TAG, "listener: TEST_ON svc=" + (svc != null));
+                    if (svc != null) svc.debugScreenOn();
                 }
             }
         };
@@ -46,6 +55,10 @@ public class NotifyRelay extends NotificationListenerService {
             IntentFilter f = new IntentFilter();
             f.addAction(Intent.ACTION_SCREEN_ON);
             f.addAction(Intent.ACTION_USER_PRESENT);
+            // 调试/远程唤醒：锁车后不想等亮屏广播时，可以手动发这个 action
+            f.addAction("com.lushu.q07car.WAKE");
+            f.addAction("com.lushu.q07car.TEST_OFF");
+            f.addAction("com.lushu.q07car.TEST_ON");
             registerReceiver(screenReceiver, f);
         } catch (Throwable t) {
             Log.w(TAG, "listener: register screen receiver failed: " + t);

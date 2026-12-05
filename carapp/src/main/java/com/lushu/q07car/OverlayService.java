@@ -95,6 +95,8 @@ public class OverlayService extends Service {
     private static final String RTSP_RIGHT = "rtsp://172.16.6.26:8888/rt";
 
     public static volatile boolean running = false;
+    /** 当前服务实例（调试/测试用）。 */
+    public static volatile OverlayService instance;
     /** 主界面是否在前台（由 MainActivity 通知）—— 用于"没人看就省资源"。 */
     public static volatile boolean uiForeground = false;
 
@@ -111,6 +113,8 @@ public class OverlayService extends Service {
      * 所以闭锁期间我们不留任何轮询/通知/窗口，只留那个空闲的无障碍组件。
      */
     private volatile boolean closing = false;
+    /** 闭锁（背光灭）期间：服务保持，但释放摄像头省电；亮屏自动重连。 */
+    private volatile boolean screenOff = false;
     private BroadcastReceiver screenReceiver;
 
     /** 车机的"关屏"是关背光（见 recon/lock-kill-mechanism.md），不走 Android 电源状态，
@@ -136,15 +140,43 @@ public class OverlayService extends Service {
         }
     }
 
-    private void shutdownForLock() {
-        if (closing) return;
-        closing = true;
-        Log.i(TAG, "[life] 闭锁（背光灭）→ 关闭服务：释放摄像头 / 卸窗口 / 撤前台通知");
-        // 关键：把界面也收掉。否则解锁时 Android 会恢复"上锁前最前面的界面"，把我们弹出来。
-        // 收掉之后解锁只会看到桌面，而我们自己在后台被无障碍服务安静地拉起来。
-        try { MainActivity.finishIfOpen(); } catch (Throwable ignored) {}
-        stopSelf();     // onDestroy 会释放摄像头、卸窗口、停线程、反注册接收器
+    /**
+     * 闭锁：不再 stopSelf（车机 force-stop 后没有任何东西能可靠拉起服务；
+     * 通知监听只能覆盖“进程被杀”这一种）。服务保留在前台，只释放摄像头，
+     * 由背光轮询在解锁时自动重连。
+     */
+    private synchronized void onScreenOff() {
+        if (screenOff) return;
+        screenOff = true;
+        Log.i(TAG, "[sleep] 闭锁（背光灭）：释放摄像头，保留服务与监听");
+        final Handler h = handler;
+        if (h == null) return;
+        h.post(new Runnable() {
+            @Override public void run() {
+                // 收掉界面，避免解锁时 Android 恢复上锁前的界面
+                try { MainActivity.finishIfOpen(); } catch (Throwable ignored) {}
+                try { releaseCameras(); } catch (Throwable ignored) {}
+            }
+        });
     }
+
+    private synchronized void onScreenOn() {
+        if (!screenOff) return;
+        screenOff = false;
+        Log.i(TAG, "[sleep] 亮屏：重新预连摄像头");
+        final Handler h = handler;
+        if (h == null) return;
+        h.post(new Runnable() {
+            @Override public void run() {
+                try { setupPreconnect(); } catch (Throwable ignored) {}
+            }
+        });
+    }
+
+    /** 调试：模拟闭锁/亮屏（adb broadcast com.lushu.q07car.TEST_OFF / TEST_ON）。 */
+    public void debugScreenOff() { onScreenOff(); }
+
+    public void debugScreenOn() { onScreenOn(); }
 
     private WindowManager wm;
     private TextView tvMain;
@@ -262,6 +294,7 @@ public class OverlayService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
         serviceStartAt = System.currentTimeMillis();
         startForegroundInternal();
 
@@ -325,7 +358,9 @@ public class OverlayService extends Service {
             screenReceiver = new BroadcastReceiver() {
                 @Override public void onReceive(Context c, Intent i) {
                     String a = i == null ? null : i.getAction();
-                    if (Intent.ACTION_SCREEN_OFF.equals(a)) shutdownForLock();
+                    if (Intent.ACTION_SCREEN_OFF.equals(a)) onScreenOff();
+                    else if (Intent.ACTION_SCREEN_ON.equals(a)
+                            || Intent.ACTION_USER_PRESENT.equals(a)) onScreenOn();
                 }
             };
             registerReceiver(screenReceiver, sf);
@@ -338,7 +373,12 @@ public class OverlayService extends Service {
         new Thread(new Runnable() {
             @Override public void run() {
                 while (alive) {
-                    if (backlightOff()) { shutdownForLock(); return; }   // 闭锁=背光灭 → 关掉自己
+                    if (backlightOff()) {
+                        onScreenOff();
+                        try { Thread.sleep(500); } catch (InterruptedException e) { return; }
+                        continue;
+                    }
+                    onScreenOn();
                     boolean need = needTurn();
                     if (need) pollTurn();
                     // 60ms → 90ms：打灯发现延迟 +30ms 基本无感，但少了 1/3 的 HIDL 往返
@@ -351,7 +391,12 @@ public class OverlayService extends Service {
         new Thread(new Runnable() {
             @Override public void run() {
                 while (alive) {
-                    if (backlightOff()) { shutdownForLock(); return; }   // 闭锁=背光灭 → 关掉自己
+                    if (backlightOff()) {
+                        onScreenOff();
+                        try { Thread.sleep(500); } catch (InterruptedException e) { return; }
+                        continue;
+                    }
+                    onScreenOn();
                     poll();
                     try { Thread.sleep(2000L); } catch (InterruptedException e) { return; }
                 }
@@ -361,7 +406,7 @@ public class OverlayService extends Service {
         // 界面节拍：只做摄像头窗口切换（很轻），100ms 保证打灯响应
         handler.post(new Runnable() {
             @Override public void run() {
-                if (closing) return;
+                if (closing || screenOff) { handler.postDelayed(this, 500L); return; }
                 updateCamera();
                 handler.postDelayed(this, 100L);
             }
@@ -370,7 +415,7 @@ public class OverlayService extends Service {
         // 看门狗：每秒体检一次（SOA 自愈 / 摄像头重连）
         handler.post(new Runnable() {
             @Override public void run() {
-                if (closing) return;
+                if (closing || screenOff) { handler.postDelayed(this, 500L); return; }
                 healthCheck();
                 handler.postDelayed(this, 1000L);
             }
@@ -379,7 +424,7 @@ public class OverlayService extends Service {
         // 数据面板：400ms 一次，且文本没变就不 setText（避免无谓重绘）
         handler.post(new Runnable() {
             @Override public void run() {
-                if (closing) return;
+                if (closing || screenOff) { handler.postDelayed(this, 500L); return; }
                 render();
                 handler.postDelayed(this, 400L);
             }
@@ -392,6 +437,7 @@ public class OverlayService extends Service {
     public void onDestroy() {
         running = false;
         alive = false;
+        if (instance == this) instance = null;
         try { if (screenReceiver != null) unregisterReceiver(screenReceiver); } catch (Throwable ignored) {}
         screenReceiver = null;
         for (int i = 0; i < 2; i++) {
