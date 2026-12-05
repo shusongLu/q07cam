@@ -3,7 +3,9 @@ package com.lushu.plugin;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.PixelFormat;
+import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
@@ -11,15 +13,18 @@ import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.TextView;
 
 /**
- * 侧摄像头窗口：预连（移到屏幕外）、打灯显示、可拖动、可缩放、可关闭。
+ * 侧摄像头窗口：预连（透明隐藏）、打灯显示、可拖动、可缩放、可关闭。
+ *
+ * 用 TextureView 而不是 SurfaceView：SurfaceView 是系统合成层，View 的 alpha/scale
+ * 都不生效，既藏不住也镜像不了；TextureView 是应用侧合成，setTransform 即可翻转。
  *
  * 所有窗口/View 操作都投递到主线程执行（转向灯回调在数据线程里），
  * 坐标统一用 gravity=TOP|LEFT 的绝对像素，拖动按增量累加，不会跳。
@@ -33,6 +38,12 @@ public class CameraOverlay {
     private static final String URL_LEFT = "rtsp://172.16.6.26:8888/lt";
     private static final String URL_RIGHT = "rtsp://172.16.6.26:8888/rt";
 
+    /**
+     * 预连隐藏：留在原位、alpha 0.004 + 64×36。
+     * TextureView 在窗口完全移出屏幕时会停止绘制，解码器会被队列堵住，
+     * 所以不能像 SurfaceView 那样移到屏幕外。
+     */
+    private static final float HIDDEN_ALPHA = 0.004f;
     private static final int HIDDEN_W = 64;
     private static final int HIDDEN_H = 36;
     private static final int MIN_W = 640;
@@ -45,7 +56,9 @@ public class CameraOverlay {
     private final int screenW, screenH;
 
     private FrameLayout root;
-    private SurfaceView surface;
+    private TextureView texture;
+    private TextView closeBtn, resizeBtn;
+    private Surface renderSurface;
     private volatile Q07RtspPlayer player;
     private WindowManager.LayoutParams lp;
     private boolean added;
@@ -94,9 +107,23 @@ public class CameraOverlay {
         if (posY > maxY) posY = maxY;
     }
 
+    /** 镜像：以视图中心翻转。TextureView 是应用侧合成，矩阵一定生效。 */
+    private void applyMirror() {
+        if (texture == null) return;
+        int w = texture.getWidth(), hh = texture.getHeight();
+        if (!mirror || w <= 0 || hh <= 0) {
+            texture.setTransform(null);
+            return;
+        }
+        Matrix m = new Matrix();
+        m.setScale(-1f, 1f, w / 2f, hh / 2f);
+        texture.setTransform(m);
+        Log.i(TAG, "mirror applied w=" + w + " h=" + hh);
+    }
+
     public void setMirror(final boolean on) {
         mirror = on;
-        h.post(() -> { if (surface != null) surface.setScaleX(on ? -1f : 1f); });
+        h.post(() -> { applyMirror(); Log.i(TAG, "mirror=" + on); });
     }
 
     private void ensureViews() {
@@ -104,22 +131,36 @@ public class CameraOverlay {
         root = new FrameLayout(ctx);
         root.setBackgroundColor(0xFF000000);
 
-        surface = new SurfaceView(ctx);
-        surface.setScaleX(mirror ? -1f : 1f);
-        root.addView(surface, new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
-
-        surface.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder h) {
+        texture = new TextureView(ctx);
+        texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int hh) {
+                renderSurface = new Surface(st);
                 surfaceReady = true;
+                applyMirror();
+                Log.i(TAG, "texture available " + w + "x" + hh);
                 if (currentSide != 0) startPlayer(currentSide);
             }
-            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {}
-            @Override public void surfaceDestroyed(SurfaceHolder h) { surfaceReady = false; }
+            @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int hh) {
+                applyMirror();
+            }
+            @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
+                surfaceReady = false;
+                final Surface old = renderSurface;
+                renderSurface = null;
+                new Thread(() -> {
+                    try { if (player != null) player.stop(); } catch (Throwable ignored) {}
+                    player = null;
+                    try { if (old != null) old.release(); } catch (Throwable ignored) {}
+                }, "q07-cam-stop").start();
+                return true;
+            }
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture st) { }
         });
+        root.addView(texture, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         // 拖动画面 → 移动窗口（增量式，绝对坐标）
-        surface.setOnTouchListener(new View.OnTouchListener() {
+        texture.setOnTouchListener(new View.OnTouchListener() {
             float lastX, lastY;
 
             @Override
@@ -159,32 +200,33 @@ public class CameraOverlay {
         });
 
         // 关闭
-        TextView close = new TextView(ctx);
-        close.setText("✕");
-        close.setTextSize(20);
-        close.setTextColor(Color.WHITE);
-        close.setTypeface(Typeface.DEFAULT_BOLD);
-        close.setGravity(Gravity.CENTER);
-        close.setBackgroundColor(0x99000000);
+        closeBtn = new TextView(ctx);
+        closeBtn.setText("✕");
+        closeBtn.setTextSize(20);
+        closeBtn.setTextColor(Color.WHITE);
+        closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        closeBtn.setGravity(Gravity.CENTER);
+        closeBtn.setBackgroundColor(0x99000000);
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(dp(48), dp(48));
         clp.gravity = Gravity.TOP | Gravity.END;
         clp.topMargin = dp(8);
         clp.rightMargin = dp(8);
-        close.setLayoutParams(clp);
-        close.setOnClickListener(v -> hide());
-        root.addView(close);
+        closeBtn.setLayoutParams(clp);
+        closeBtn.setOnClickListener(v -> hide());
+        closeBtn.setVisibility(View.GONE);
+        root.addView(closeBtn);
 
         // 缩放（右下角）
-        TextView handle = new TextView(ctx);
-        handle.setText("◢");
-        handle.setTextSize(20);
-        handle.setTextColor(Color.WHITE);
-        handle.setGravity(Gravity.CENTER);
-        handle.setBackgroundColor(0x99000000);
+        resizeBtn = new TextView(ctx);
+        resizeBtn.setText("◢");
+        resizeBtn.setTextSize(20);
+        resizeBtn.setTextColor(Color.WHITE);
+        resizeBtn.setGravity(Gravity.CENTER);
+        resizeBtn.setBackgroundColor(0x99000000);
         FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(dp(48), dp(48));
         hlp.gravity = Gravity.BOTTOM | Gravity.END;
-        handle.setLayoutParams(hlp);
-        handle.setOnTouchListener(new View.OnTouchListener() {
+        resizeBtn.setLayoutParams(hlp);
+        resizeBtn.setOnTouchListener(new View.OnTouchListener() {
             float lastX;
 
             @Override
@@ -217,7 +259,8 @@ public class CameraOverlay {
                 return false;
             }
         });
-        root.addView(handle);
+        resizeBtn.setVisibility(View.GONE);
+        root.addView(resizeBtn);
     }
 
     private void addWindow() {
@@ -228,15 +271,17 @@ public class CameraOverlay {
                     HIDDEN_W, HIDDEN_H,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                    PixelFormat.TRANSLUCENT);
+                    PixelFormat.OPAQUE);
             lp.gravity = Gravity.TOP | Gravity.LEFT;
-            lp.x = -1000;
-            lp.y = -1000;
-            root.setAlpha(1f);
+            lp.x = posX;
+            lp.y = posY;
+            lp.alpha = HIDDEN_ALPHA;
             wm.addView(root, lp);
             added = true;
-            Log.i(TAG, "camera window added");
+            Log.i(TAG, "camera window added (hidden)");
         } catch (Throwable t) {
             Log.e(TAG, "addWindow", t);
         }
@@ -244,6 +289,8 @@ public class CameraOverlay {
 
     private void startPlayer(final int side) {
         if (!surfaceReady) return;
+        final Surface s = renderSurface;
+        if (s == null) return;
         new Thread(() -> {
             try {
                 if (player != null) {
@@ -253,7 +300,7 @@ public class CameraOverlay {
                 String url = side == SIDE_LEFT ? URL_LEFT : URL_RIGHT;
                 Q07RtspPlayer p = new Q07RtspPlayer(ctx, url);
                 player = p;
-                p.start(surface.getHolder().getSurface());
+                p.start(s);
                 Log.i(TAG, "camera start side=" + side);
             } catch (Throwable t) {
                 Log.e(TAG, "startPlayer", t);
@@ -261,7 +308,7 @@ public class CameraOverlay {
         }, "q07-cam-start").start();
     }
 
-    /** 预连：窗口藏在屏幕外，Surface 一直活着。任何线程可调用。 */
+    /** 预连：窗口留在原位、近全透明，SurfaceTexture 一直有人取帧。任何线程可调用。 */
     public void preconnect(final int side) {
         h.post(() -> preconnectUi(side));
     }
@@ -279,12 +326,15 @@ public class CameraOverlay {
         if (lp == null || root == null) return;
         visible = false;
         try {
-            // SurfaceView 不受 View alpha 影响，只能移出屏幕外才真正看不见
             lp.width = HIDDEN_W;
             lp.height = HIDDEN_H;
-            lp.x = -1000;
-            lp.y = -1000;
-            root.setAlpha(1f);
+            lp.x = posX;
+            lp.y = posY;
+            lp.alpha = HIDDEN_ALPHA;
+            // 隐藏时是 64x36 的小窗，必须 NOT_TOUCHABLE，否则会吞掉下面的点击
+            lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            if (closeBtn != null) closeBtn.setVisibility(View.GONE);
+            if (resizeBtn != null) resizeBtn.setVisibility(View.GONE);
             if (added) wm.updateViewLayout(root, lp);
             Log.i(TAG, "camera hidden");
         } catch (Throwable t) {
@@ -301,8 +351,12 @@ public class CameraOverlay {
             lp.height = shownH;
             lp.x = posX;
             lp.y = posY;
-            root.setAlpha(1f);
+            lp.alpha = 1f;
+            lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            if (closeBtn != null) closeBtn.setVisibility(View.VISIBLE);
+            if (resizeBtn != null) resizeBtn.setVisibility(View.VISIBLE);
             if (added) wm.updateViewLayout(root, lp);
+            applyMirror();
             Log.i(TAG, "camera shown " + shownW + "x" + shownH + " at " + posX + "," + posY);
         } catch (Throwable t) {
             Log.e(TAG, "applyShown", t);
@@ -342,10 +396,14 @@ public class CameraOverlay {
             try { if (player != null) player.stop(); } catch (Throwable ignored) {}
             player = null;
             try { if (added && root != null) wm.removeView(root); } catch (Throwable ignored) {}
+            try { if (renderSurface != null) renderSurface.release(); } catch (Throwable ignored) {}
+            renderSurface = null;
             added = false;
             visible = false;
             root = null;
-            surface = null;
+            texture = null;
+            closeBtn = null;
+            resizeBtn = null;
         });
     }
 }

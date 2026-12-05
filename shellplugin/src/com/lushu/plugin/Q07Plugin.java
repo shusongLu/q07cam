@@ -96,7 +96,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public String version() {
-        return "2.1-cam";
+        return "2.2-tex";
     }
 
     @Override
