@@ -21,13 +21,14 @@ import android.widget.FrameLayout;
 import android.widget.TextView;
 
 /**
- * 侧摄像头窗口：预连（透明隐藏）、打灯显示、可拖动、可缩放、可关闭。
+ * 侧摄像头窗口（左右各一个，与 carapp 同款）：
+ *  - 预连：留在原位 alpha 0.004 + 64×36，TextureView 持续出帧；
+ *  - 打灯：放大到 camW×camH、alpha 1，另一侧自动隐藏；
+ *  - 可拖动 / 右下角缩放 / 右上角 ✕（本次转向周期内不再弹）；
+ *  - 左右可分别设置镜像模式：h(水平) / v(垂直) / hv / none。
  *
- * 用 TextureView 而不是 SurfaceView：SurfaceView 是系统合成层，View 的 alpha/scale
- * 都不生效，既藏不住也镜像不了；TextureView 是应用侧合成，setTransform 即可翻转。
- *
- * 所有窗口/View 操作都投递到主线程执行（转向灯回调在数据线程里），
- * 坐标统一用 gravity=TOP|LEFT 的绝对像素，拖动按增量累加，不会跳。
+ * TextureView 是应用侧合成，setTransform 能真正翻转；SurfaceView 做不到。
+ * 所有窗口操作都在主线程执行（转向灯回调在数据线程里）。
  */
 public class CameraOverlay {
 
@@ -38,16 +39,26 @@ public class CameraOverlay {
     private static final String URL_LEFT = "rtsp://172.16.6.26:8888/lt";
     private static final String URL_RIGHT = "rtsp://172.16.6.26:8888/rt";
 
-    /**
-     * 预连隐藏：留在原位、alpha 0.004 + 64×36。
-     * TextureView 在窗口完全移出屏幕时会停止绘制，解码器会被队列堵住，
-     * 所以不能像 SurfaceView 那样移到屏幕外。
-     */
     private static final float HIDDEN_ALPHA = 0.004f;
-    private static final int HIDDEN_W = 64;
-    private static final int HIDDEN_H = 36;
-    private static final int MIN_W = 640;
-    private static final int MAX_W = 2200;
+    private static final int HIDDEN_W = 64, HIDDEN_H = 36;
+    private static final int MIN_W = 480, MAX_W = 2400;
+
+    /** carapp 的默认布局。 */
+    private static final int DEF_X = 470, DEF_Y = 745, DEF_W = 960, DEF_H = 540;
+
+    private class Side {
+        final int idx;
+        FrameLayout root;
+        TextureView texture;
+        TextView closeBtn, resizeBtn;
+        Surface surface;
+        Q07RtspPlayer player;
+        WindowManager.LayoutParams lp;
+        boolean added, surfaceReady, visible;
+        String mirror = "h";
+
+        Side(int idx) { this.idx = idx; }
+    }
 
     private final Context ctx;
     private final WindowManager wm;
@@ -55,19 +66,11 @@ public class CameraOverlay {
     private final Handler h = new Handler(Looper.getMainLooper());
     private final int screenW, screenH;
 
-    private FrameLayout root;
-    private TextureView texture;
-    private TextView closeBtn, resizeBtn;
-    private Surface renderSurface;
-    private volatile Q07RtspPlayer player;
-    private WindowManager.LayoutParams lp;
-    private boolean added;
-    private int currentSide;
-    private boolean surfaceReady;
-    private boolean visible;
-    private boolean mirror = true;
+    private final Side left = new Side(SIDE_LEFT);
+    private final Side right = new Side(SIDE_RIGHT);
 
-    private int shownW, shownH, posX, posY;
+    private int camW, camH, camX, camY;
+    private boolean dismissed;
 
     public CameraOverlay(Context ctx, SharedPreferences sp) {
         this.ctx = ctx;
@@ -82,85 +85,105 @@ public class CameraOverlay {
         screenW = Math.max(dm.widthPixels, 1280);
         screenH = Math.max(dm.heightPixels, 720);
 
-        int defW = (int) (screenW * 0.52f);
-        if (defW < 960) defW = 960;
-        shownW = sp.getInt("camW", defW);
-        if (shownW < MIN_W || shownW > MAX_W) shownW = defW;
-        shownH = shownW * 9 / 16;
-        posX = sp.getInt("camX", screenW - shownW - 40);
-        posY = sp.getInt("camY", 40);
+        reloadLayout();
+        left.mirror = sp.getString("mirror_left", "h");
+        right.mirror = sp.getString("mirror_right", "h");
+        Log.i(TAG, "camera " + camW + "x" + camH + " at " + camX + "," + camY
+                + " mirror L=" + left.mirror + " R=" + right.mirror);
+    }
+
+    public void reloadLayout() {
+        camW = sp.getInt("camW", DEF_W);
+        if (camW < MIN_W || camW > MAX_W) camW = DEF_W;
+        camH = camW * 9 / 16;
+        camX = sp.getInt("camX", DEF_X);
+        camY = sp.getInt("camY", DEF_Y);
         clampPos();
-        Log.i(TAG, "camera size=" + shownW + "x" + shownH + " at " + posX + "," + posY);
     }
 
     private int dp(float v) {
-        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
-                ctx.getResources().getDisplayMetrics());
+        return (int) (v * ctx.getResources().getDisplayMetrics().density + 0.5f);
     }
 
     private void clampPos() {
-        if (posX < 0) posX = 0;
-        if (posY < 0) posY = 0;
-        int maxX = Math.max(0, screenW - shownW);
-        int maxY = Math.max(0, screenH - shownH);
-        if (posX > maxX) posX = maxX;
-        if (posY > maxY) posY = maxY;
+        if (camX < 0) camX = 0;
+        if (camY < 0) camY = 0;
+        int maxX = Math.max(0, screenW - camW);
+        int maxY = Math.max(0, screenH - camH);
+        if (camX > maxX) camX = maxX;
+        if (camY > maxY) camY = maxY;
     }
 
-    /** 镜像：以视图中心翻转。TextureView 是应用侧合成，矩阵一定生效。 */
-    private void applyMirror() {
-        if (texture == null) return;
-        int w = texture.getWidth(), hh = texture.getHeight();
-        if (!mirror || w <= 0 || hh <= 0) {
-            texture.setTransform(null);
+    private Side side(int s) { return s == SIDE_LEFT ? left : right; }
+
+    private String urlOf(int s) { return s == SIDE_LEFT ? URL_LEFT : URL_RIGHT; }
+
+    // ---------------------------------------------------------------- 镜像
+
+    private void applyMirror(Side s) {
+        if (s.texture == null) return;
+        int w = s.texture.getWidth(), hh = s.texture.getHeight();
+        String mode = s.mirror == null ? "h" : s.mirror;
+        boolean hz = mode.contains("h");
+        boolean vt = mode.contains("v");
+        if ((!hz && !vt) || w <= 0 || hh <= 0) {
+            s.texture.setTransform(null);
             return;
         }
         Matrix m = new Matrix();
-        m.setScale(-1f, 1f, w / 2f, hh / 2f);
-        texture.setTransform(m);
-        Log.i(TAG, "mirror applied w=" + w + " h=" + hh);
+        m.setScale(hz ? -1f : 1f, vt ? -1f : 1f, w / 2f, hh / 2f);
+        s.texture.setTransform(m);
     }
 
-    public void setMirror(final boolean on) {
-        mirror = on;
-        h.post(() -> { applyMirror(); Log.i(TAG, "mirror=" + on); });
+    public void setMirrorModes(final String leftMode, final String rightMode) {
+        h.post(() -> {
+            left.mirror = leftMode;
+            right.mirror = rightMode;
+            sp.edit().putString("mirror_left", leftMode)
+                    .putString("mirror_right", rightMode).apply();
+            applyMirror(left);
+            applyMirror(right);
+            Log.i(TAG, "mirror modes L=" + leftMode + " R=" + rightMode);
+        });
     }
 
-    private void ensureViews() {
-        if (root != null) return;
-        root = new FrameLayout(ctx);
-        root.setBackgroundColor(0xFF000000);
+    // ---------------------------------------------------------------- 建窗口
 
-        texture = new TextureView(ctx);
-        texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+    private void ensure(final Side s) {
+        if (s.root != null) return;
+        s.root = new FrameLayout(ctx);
+        s.root.setBackgroundColor(0xFF000000);
+
+        s.texture = new TextureView(ctx);
+        s.texture.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int hh) {
-                renderSurface = new Surface(st);
-                surfaceReady = true;
-                applyMirror();
-                Log.i(TAG, "texture available " + w + "x" + hh);
-                if (currentSide != 0) startPlayer(currentSide);
+                s.surface = new Surface(st);
+                s.surfaceReady = true;
+                applyMirror(s);
+                Log.i(TAG, "texture available side=" + s.idx + " " + w + "x" + hh);
+                if (s.player == null) startPlayer(s);
             }
             @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int hh) {
-                applyMirror();
+                applyMirror(s);
             }
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
-                surfaceReady = false;
-                final Surface old = renderSurface;
-                renderSurface = null;
+                s.surfaceReady = false;
+                final Surface old = s.surface;
+                final Q07RtspPlayer oldPlayer = s.player;
+                s.surface = null;
+                s.player = null;
                 new Thread(() -> {
-                    try { if (player != null) player.stop(); } catch (Throwable ignored) {}
-                    player = null;
+                    try { if (oldPlayer != null) oldPlayer.stop(); } catch (Throwable ignored) {}
                     try { if (old != null) old.release(); } catch (Throwable ignored) {}
                 }, "q07-cam-stop").start();
                 return true;
             }
             @Override public void onSurfaceTextureUpdated(SurfaceTexture st) { }
         });
-        root.addView(texture, new FrameLayout.LayoutParams(
+        s.root.addView(s.texture, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 拖动画面 → 移动窗口（增量式，绝对坐标）
-        texture.setOnTouchListener(new View.OnTouchListener() {
+        s.texture.setOnTouchListener(new View.OnTouchListener() {
             float lastX, lastY;
 
             @Override
@@ -171,27 +194,25 @@ public class CameraOverlay {
                         lastY = e.getRawY();
                         return true;
                     case MotionEvent.ACTION_MOVE: {
-                        if (lp == null) return true;
-                        int dx = (int) (e.getRawX() - lastX);
-                        int dy = (int) (e.getRawY() - lastY);
+                        if (s.lp == null) return true;
+                        s.lp.x += (int) (e.getRawX() - lastX);
+                        s.lp.y += (int) (e.getRawY() - lastY);
                         lastX = e.getRawX();
                         lastY = e.getRawY();
-                        lp.x += dx;
-                        lp.y += dy;
-                        int maxX = Math.max(0, screenW - lp.width);
-                        int maxY = Math.max(0, screenH - lp.height);
-                        if (lp.x < 0) lp.x = 0;
-                        if (lp.y < 0) lp.y = 0;
-                        if (lp.x > maxX) lp.x = maxX;
-                        if (lp.y > maxY) lp.y = maxY;
-                        try { wm.updateViewLayout(root, lp); } catch (Throwable ignored) {}
+                        int maxX = Math.max(0, screenW - s.lp.width);
+                        int maxY = Math.max(0, screenH - s.lp.height);
+                        if (s.lp.x < 0) s.lp.x = 0;
+                        if (s.lp.y < 0) s.lp.y = 0;
+                        if (s.lp.x > maxX) s.lp.x = maxX;
+                        if (s.lp.y > maxY) s.lp.y = maxY;
+                        try { wm.updateViewLayout(s.root, s.lp); } catch (Throwable ignored) {}
                         return true;
                     }
                     case MotionEvent.ACTION_UP:
-                        if (lp != null) {
-                            posX = lp.x;
-                            posY = lp.y;
-                            sp.edit().putInt("camX", posX).putInt("camY", posY).apply();
+                        if (s.lp != null) {
+                            camX = s.lp.x;
+                            camY = s.lp.y;
+                            sp.edit().putInt("camX", camX).putInt("camY", camY).apply();
                         }
                         return true;
                 }
@@ -199,34 +220,32 @@ public class CameraOverlay {
             }
         });
 
-        // 关闭
-        closeBtn = new TextView(ctx);
-        closeBtn.setText("✕");
-        closeBtn.setTextSize(20);
-        closeBtn.setTextColor(Color.WHITE);
-        closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setBackgroundColor(0x99000000);
+        s.closeBtn = new TextView(ctx);
+        s.closeBtn.setText("✕");
+        s.closeBtn.setTextSize(20);
+        s.closeBtn.setTextColor(Color.WHITE);
+        s.closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        s.closeBtn.setGravity(Gravity.CENTER);
+        s.closeBtn.setBackgroundColor(0x99000000);
         FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(dp(48), dp(48));
         clp.gravity = Gravity.TOP | Gravity.END;
         clp.topMargin = dp(8);
         clp.rightMargin = dp(8);
-        closeBtn.setLayoutParams(clp);
-        closeBtn.setOnClickListener(v -> hide());
-        closeBtn.setVisibility(View.GONE);
-        root.addView(closeBtn);
+        s.closeBtn.setLayoutParams(clp);
+        s.closeBtn.setOnClickListener(v -> dismiss(s.idx));
+        s.closeBtn.setVisibility(View.GONE);
+        s.root.addView(s.closeBtn);
 
-        // 缩放（右下角）
-        resizeBtn = new TextView(ctx);
-        resizeBtn.setText("◢");
-        resizeBtn.setTextSize(20);
-        resizeBtn.setTextColor(Color.WHITE);
-        resizeBtn.setGravity(Gravity.CENTER);
-        resizeBtn.setBackgroundColor(0x99000000);
+        s.resizeBtn = new TextView(ctx);
+        s.resizeBtn.setText("◢");
+        s.resizeBtn.setTextSize(20);
+        s.resizeBtn.setTextColor(Color.WHITE);
+        s.resizeBtn.setGravity(Gravity.CENTER);
+        s.resizeBtn.setBackgroundColor(0x99000000);
         FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(dp(48), dp(48));
         hlp.gravity = Gravity.BOTTOM | Gravity.END;
-        resizeBtn.setLayoutParams(hlp);
-        resizeBtn.setOnTouchListener(new View.OnTouchListener() {
+        s.resizeBtn.setLayoutParams(hlp);
+        s.resizeBtn.setOnTouchListener(new View.OnTouchListener() {
             float lastX;
 
             @Override
@@ -236,38 +255,37 @@ public class CameraOverlay {
                         lastX = e.getRawX();
                         return true;
                     case MotionEvent.ACTION_MOVE: {
-                        if (lp == null) return true;
-                        int dx = (int) (e.getRawX() - lastX);
+                        if (s.lp == null) return true;
+                        int w = s.lp.width + (int) (e.getRawX() - lastX);
                         lastX = e.getRawX();
-                        int w = lp.width + dx;
                         if (w < MIN_W) w = MIN_W;
                         if (w > MAX_W) w = MAX_W;
-                        if (lp.x + w > screenW) w = screenW - lp.x;
-                        lp.width = w;
-                        lp.height = w * 9 / 16;
-                        try { wm.updateViewLayout(root, lp); } catch (Throwable ignored) {}
+                        if (s.lp.x + w > screenW) w = screenW - s.lp.x;
+                        s.lp.width = w;
+                        s.lp.height = w * 9 / 16;
+                        try { wm.updateViewLayout(s.root, s.lp); } catch (Throwable ignored) {}
                         return true;
                     }
                     case MotionEvent.ACTION_UP:
-                        if (lp != null) {
-                            shownW = lp.width;
-                            shownH = lp.height;
-                            sp.edit().putInt("camW", shownW).apply();
+                        if (s.lp != null) {
+                            camW = s.lp.width;
+                            camH = s.lp.height;
+                            sp.edit().putInt("camW", camW).apply();
                         }
                         return true;
                 }
                 return false;
             }
         });
-        resizeBtn.setVisibility(View.GONE);
-        root.addView(resizeBtn);
+        s.resizeBtn.setVisibility(View.GONE);
+        s.root.addView(s.resizeBtn);
     }
 
-    private void addWindow() {
-        if (added) return;
+    private void addWindow(Side s) {
+        if (s.added) return;
+        ensure(s);
         try {
-            if (root == null) return;
-            lp = new WindowManager.LayoutParams(
+            s.lp = new WindowManager.LayoutParams(
                     HIDDEN_W, HIDDEN_H,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -275,135 +293,171 @@ public class CameraOverlay {
                             | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
                             | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                     PixelFormat.OPAQUE);
-            lp.gravity = Gravity.TOP | Gravity.LEFT;
-            lp.x = posX;
-            lp.y = posY;
-            lp.alpha = HIDDEN_ALPHA;
-            wm.addView(root, lp);
-            added = true;
-            Log.i(TAG, "camera window added (hidden)");
+            s.lp.gravity = Gravity.TOP | Gravity.LEFT;
+            s.lp.x = camX;
+            s.lp.y = camY;
+            s.lp.alpha = HIDDEN_ALPHA;
+            wm.addView(s.root, s.lp);
+            s.added = true;
+            Log.i(TAG, "camera window added side=" + s.idx);
         } catch (Throwable t) {
-            Log.e(TAG, "addWindow", t);
+            Log.e(TAG, "addWindow side=" + s.idx, t);
         }
     }
 
-    private void startPlayer(final int side) {
-        if (!surfaceReady) return;
-        final Surface s = renderSurface;
-        if (s == null) return;
+    private void removeWindow(Side s) {
+        final Q07RtspPlayer oldPlayer = s.player;
+        final Surface oldSurface = s.surface;
+        s.player = null;
+        s.surface = null;
+        s.surfaceReady = false;
+        new Thread(() -> {
+            try { if (oldPlayer != null) oldPlayer.stop(); } catch (Throwable ignored) {}
+            try { if (oldSurface != null) oldSurface.release(); } catch (Throwable ignored) {}
+        }, "q07-cam-stop").start();
+        try {
+            if (s.added && s.root != null) wm.removeView(s.root);
+        } catch (Throwable ignored) {}
+        s.added = false;
+        s.visible = false;
+        s.root = null;
+        s.texture = null;
+        s.closeBtn = null;
+        s.resizeBtn = null;
+        s.lp = null;
+    }
+
+    private void startPlayer(final Side s) {
+        if (!s.surfaceReady) return;
+        final Surface surf = s.surface;
+        if (surf == null) return;
         new Thread(() -> {
             try {
-                if (player != null) {
-                    try { player.stop(); } catch (Throwable ignored) {}
-                    player = null;
+                if (s.player != null) {
+                    try { s.player.stop(); } catch (Throwable ignored) {}
+                    s.player = null;
                 }
-                String url = side == SIDE_LEFT ? URL_LEFT : URL_RIGHT;
-                Q07RtspPlayer p = new Q07RtspPlayer(ctx, url);
-                player = p;
-                p.start(s);
-                Log.i(TAG, "camera start side=" + side);
+                Q07RtspPlayer p = new Q07RtspPlayer(ctx, urlOf(s.idx));
+                s.player = p;
+                p.start(surf);
+                Log.i(TAG, "camera start side=" + s.idx);
             } catch (Throwable t) {
-                Log.e(TAG, "startPlayer", t);
+                Log.e(TAG, "startPlayer side=" + s.idx, t);
             }
         }, "q07-cam-start").start();
     }
 
-    /** 预连：窗口留在原位、近全透明，SurfaceTexture 一直有人取帧。任何线程可调用。 */
-    public void preconnect(final int side) {
-        h.post(() -> preconnectUi(side));
-    }
+    // ---------------------------------------------------------------- 显示 / 隐藏
 
-    private void preconnectUi(int side) {
-        if (side == 0) { hideUi(); return; }
-        ensureViews();
-        addWindow();
-        if (currentSide != side) { currentSide = side; startPlayer(side); }
-        if (!visible) applyHidden();
-        Log.i(TAG, "preconnect side=" + side + " visible=" + visible);
-    }
-
-    private void applyHidden() {
-        if (lp == null || root == null) return;
-        visible = false;
+    private void applyHidden(Side s) {
+        if (s.lp == null || s.root == null) return;
+        s.visible = false;
         try {
-            lp.width = HIDDEN_W;
-            lp.height = HIDDEN_H;
-            lp.x = posX;
-            lp.y = posY;
-            lp.alpha = HIDDEN_ALPHA;
-            // 隐藏时是 64x36 的小窗，必须 NOT_TOUCHABLE，否则会吞掉下面的点击
-            lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-            if (closeBtn != null) closeBtn.setVisibility(View.GONE);
-            if (resizeBtn != null) resizeBtn.setVisibility(View.GONE);
-            if (added) wm.updateViewLayout(root, lp);
-            Log.i(TAG, "camera hidden");
+            s.lp.width = HIDDEN_W;
+            s.lp.height = HIDDEN_H;
+            s.lp.x = camX;
+            s.lp.y = camY;
+            s.lp.alpha = HIDDEN_ALPHA;
+            s.lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            if (s.closeBtn != null) s.closeBtn.setVisibility(View.GONE);
+            if (s.resizeBtn != null) s.resizeBtn.setVisibility(View.GONE);
+            if (s.added) wm.updateViewLayout(s.root, s.lp);
         } catch (Throwable t) {
-            Log.e(TAG, "applyHidden", t);
+            Log.e(TAG, "applyHidden side=" + s.idx, t);
         }
     }
 
-    private void applyShown() {
-        if (lp == null || root == null) return;
-        visible = true;
+    private void applyShown(Side s) {
+        if (s.lp == null || s.root == null) return;
         clampPos();
+        s.visible = true;
         try {
-            lp.width = shownW;
-            lp.height = shownH;
-            lp.x = posX;
-            lp.y = posY;
-            lp.alpha = 1f;
-            lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
-            if (closeBtn != null) closeBtn.setVisibility(View.VISIBLE);
-            if (resizeBtn != null) resizeBtn.setVisibility(View.VISIBLE);
-            if (added) wm.updateViewLayout(root, lp);
-            applyMirror();
-            Log.i(TAG, "camera shown " + shownW + "x" + shownH + " at " + posX + "," + posY);
+            s.lp.width = camW;
+            s.lp.height = camH;
+            s.lp.x = camX;
+            s.lp.y = camY;
+            s.lp.alpha = 1f;
+            s.lp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            if (s.closeBtn != null) s.closeBtn.setVisibility(View.VISIBLE);
+            if (s.resizeBtn != null) s.resizeBtn.setVisibility(View.VISIBLE);
+            if (s.added) wm.updateViewLayout(s.root, s.lp);
+            applyMirror(s);
+            Log.i(TAG, "camera shown side=" + s.idx + " " + camW + "x" + camH + " at " + camX + "," + camY);
         } catch (Throwable t) {
-            Log.e(TAG, "applyShown", t);
+            Log.e(TAG, "applyShown side=" + s.idx, t);
         }
     }
 
-    /** 显示摄像头窗口。任何线程可调用。 */
+    private void ensureSideStart(Side s) {
+        addWindow(s);
+        if (s.player == null) startPlayer(s);
+    }
+
+    /** 预连 mask：SIDE_LEFT|SIDE_RIGHT。任何线程可调用。 */
+    public void preconnect(final int mask) {
+        h.post(() -> {
+            if ((mask & SIDE_LEFT) != 0) ensureSideStart(left); else if (left.added) removeWindow(left);
+            if ((mask & SIDE_RIGHT) != 0) ensureSideStart(right); else if (right.added) removeWindow(right);
+            if ((mask & SIDE_LEFT) != 0 && !left.visible) applyHidden(left);
+            if ((mask & SIDE_RIGHT) != 0 && !right.visible) applyHidden(right);
+            Log.i(TAG, "preconnect mask=" + mask);
+        });
+    }
+
+    /** 显示某一侧（会隐藏另一侧）。任何线程可调用。 */
     public void show(final int side) {
-        Log.i(TAG, "show request side=" + side);
         h.post(() -> showUi(side));
     }
 
     private void showUi(int side) {
         if (side == 0) { hideUi(); return; }
-        ensureViews();
-        addWindow();
-        if (currentSide != side) { currentSide = side; startPlayer(side); }
-        applyShown();
+        dismissed = false;
+        Side s = side(side);
+        Side o = side(side == SIDE_LEFT ? SIDE_RIGHT : SIDE_LEFT);
+        ensureSideStart(s);
+        if (o.added) applyHidden(o);
+        applyShown(s);
     }
 
-    /** 隐藏摄像头窗口（保留预连）。任何线程可调用。 */
+    /** 隐藏两侧（保留预连）。任何线程可调用。 */
     public void hide() {
         h.post(this::hideUi);
     }
 
     private void hideUi() {
-        if (!added) { currentSide = 0; return; }
-        if (visible) applyHidden();
+        if (left.added) applyHidden(left);
+        if (right.added) applyHidden(right);
     }
 
-    public long frames() { Q07RtspPlayer p = player; return p == null ? -1 : p.frames(); }
+    /** 用户点 ✕：本转向灯周期内不再自动弹出。 */
+    public void dismiss(final int side) {
+        h.post(() -> {
+            dismissed = true;
+            Log.i(TAG, "camera dismissed side=" + side);
+            hideUi();
+        });
+    }
 
-    public boolean isPlaying() { Q07RtspPlayer p = player; return p != null && p.isPlaying(); }
+    public void clearDismiss() { dismissed = false; }
+
+    public boolean isDismissed() { return dismissed; }
+
+    public long frames() {
+        long a = left.player == null ? -1 : left.player.frames();
+        long b = right.player == null ? -1 : right.player.frames();
+        return Math.max(a, b);
+    }
+
+    public int activeSide() {
+        if (left.visible) return SIDE_LEFT;
+        if (right.visible) return SIDE_RIGHT;
+        return 0;
+    }
 
     public void release() {
         h.post(() -> {
-            try { if (player != null) player.stop(); } catch (Throwable ignored) {}
-            player = null;
-            try { if (added && root != null) wm.removeView(root); } catch (Throwable ignored) {}
-            try { if (renderSurface != null) renderSurface.release(); } catch (Throwable ignored) {}
-            renderSurface = null;
-            added = false;
-            visible = false;
-            root = null;
-            texture = null;
-            closeBtn = null;
-            resizeBtn = null;
+            removeWindow(left);
+            removeWindow(right);
         });
     }
 }
