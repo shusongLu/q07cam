@@ -25,6 +25,10 @@ public class NotificationRelay extends NotificationListenerService {
     @Override
     public void onListenerConnected() {
         Log.i(TAG, "notification listener connected");
+        // 进程被杀后系统只会把通知监听重新拉起来（不会拉 ShellService）——
+        // 这里顺手把插件加载上，否则锁车后摄像头/打灯弹窗要等用户打开一次界面才恢复。
+        PluginManager.get(this).ensureLoaded();
+        try { ShellService.start(this); } catch (Throwable ignored) {}
         PluginManager.dispatchNotifyState(true);
     }
 

@@ -24,6 +24,8 @@ public class A11yService extends AccessibilityService {
     protected void onServiceConnected() {
         instance = this;
         Log.i(TAG, "a11y connected");
+        // 无障碍服务被系统拉起时也确保插件加载（进程可能是刚被重建的）
+        PluginManager.get(this).ensureLoaded();
         PluginManager.dispatchA11yState(true);
     }
 
