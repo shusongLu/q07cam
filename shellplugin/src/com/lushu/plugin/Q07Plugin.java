@@ -98,6 +98,8 @@ public class Q07Plugin implements Plugin {
     private BroadcastReceiver simReceiver;
     private BroadcastReceiver screenReceiver;
     private volatile boolean screenOn = true;
+    private volatile boolean uiVisible;
+    private static final String BL_PATH = "/sys/class/backlight/panel0/bl_power";
 
     // ---------------- 数据 ----------------
     private volatile float speed;
@@ -139,7 +141,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public String version() {
-        return "3.3-diag";
+        return "3.4-bl";
     }
 
     // ================================================================ 生命周期
@@ -271,6 +273,7 @@ public class Q07Plugin implements Plugin {
     @Override
     public void onResume() {
         running = true;
+        uiVisible = true;
         // 主界面在前台时不显示悬浮面板，免得盖住页面（离开后恢复）
         if (panel != null && panel.isShown()) {
             panel.hide();
@@ -285,6 +288,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public void onPause() {
+        uiVisible = false;
         if (panelHiddenForUi && sp.getBoolean("panel", true) && panel != null) {
             panelHiddenForUi = false;
             panel.show();
@@ -1188,9 +1192,19 @@ public class Q07Plugin implements Plugin {
     private void loop() {
         while (running) {
             try {
-                if (!screenOn) {
+                // 这台车闭锁是关背光，不走 Android 的 SCREEN_OFF 广播，
+                // 所以直接用 sysfs 判断；闭锁释放摄像头，亮屏自动重连。
+                boolean off = backlightOff();
+                if (off) {
+                    if (screenOn) {
+                        screenOn = false;
+                        onLocked();
+                    }
                     Thread.sleep(500);
                     continue;
+                } else if (!screenOn) {
+                    screenOn = true;
+                    onUnlocked();
                 }
                 if (soa == null) initSoa();
                 if (soaReady) poll();
@@ -1204,6 +1218,50 @@ public class Q07Plugin implements Plugin {
             } catch (InterruptedException e) {
                 return;
             }
+        }
+    }
+
+    private boolean backlightOff() {
+        try {
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(BL_PATH));
+            String l = r.readLine();
+            r.close();
+            if (l == null) return false;
+            l = l.trim();
+            // 读不到/解析失败一律当“亮着”，避免误释放
+            return !l.isEmpty() && Integer.parseInt(l) != 0;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void onLocked() {
+        Log.i(TAG, "lock (backlight off): release cameras");
+        try { camera.hide(); } catch (Throwable ignored) {}
+        try { camera.release(); } catch (Throwable ignored) {}
+        finishHostUi();
+    }
+
+    private void onUnlocked() {
+        Log.i(TAG, "unlock (backlight on): preconnect cameras");
+        try {
+            camera.reloadLayout();
+            camera.preconnect(preconnectMask());
+        } catch (Throwable ignored) {}
+        if (!uiVisible && sp.getBoolean("panel", true) && panel != null) panel.show();
+    }
+
+    /** 1.1 壳才有 Host.invoke("finishUi")；1.0 壳上没有，反射失败就忽略。 */
+    private void finishHostUi() {
+        try {
+            Class<?> api = Class.forName("com.lushu.q07shell.api.Host");
+            Object v = api.getMethod("hostApi").invoke(host);
+            int ver = v instanceof Number ? ((Number) v).intValue() : 0;
+            if (ver >= 1) {
+                api.getMethod("invoke", String.class, Object.class)
+                        .invoke(host, "finishUi", null);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
