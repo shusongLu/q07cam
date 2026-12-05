@@ -22,6 +22,13 @@ android {
         versionName = "1.1"
     }
 
+    sourceSets {
+        getByName("main") {
+            // 壳要自带插件和 SOA dex，车友装完市场版就能直接用，不需要 adb push
+            assets.srcDirs("src/main/assets", "../carapp/src/main/assets")
+        }
+    }
+
     signingConfigs {
         if (hasReleaseKey) {
             create("release") {

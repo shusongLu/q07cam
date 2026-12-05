@@ -26,6 +26,9 @@
   （包含 `INTERNAL_SYSTEM_WINDOW`、`MEDIA_CONTENT_CONTROL`）。新增首次打开时运行时申请
   危险级车控权限 `CAR_SPEED` / `CAR_ENERGY`；其余车控权限是签名级，市场签名无法获得，
   只能平台签名安装。
+- **市场版自带插件**：APK assets 里打包了 `plugin.dex`（3.4-bl）和 12 个 `soa*.dex`
+  （约 19.4 MB）。首次启动会复制到 `Android/data/com.lushu.q07shell/files/`，
+  其他车友从市场装完即可用，不需要 adb push。
 - **权限无新增**，manifest 权限与 1.0 完全一致；仅版本号、组件回调和上述扩展。
 
 ## 打包信息
@@ -37,7 +40,8 @@
 | versionName | `1.1` |
 | 签名 | `CN=q07battery`，SHA-256 `11d9e2c984074a23b3e085d2a97bb036d29e2004ba30e167c265191d9126b43e` |
 | APK | `shell/build/outputs/apk/release/shell-release.apk` |
-| SHA-256 | `A40265D20C65DFFF65E81141D173F77A2E6B782CA51C8FF38AD11422ACAF3283` |
+| APK 大小 | 22,715,180 字节（约 21.7 MB，含插件和 SOA dex） |
+| SHA-256 | `24AC957EFB7DC327F271043E69F6094413DBBCBB195C5B88BBED5CD29E18E687` |
 
 ## 安装后验证
 

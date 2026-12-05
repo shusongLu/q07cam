@@ -180,9 +180,47 @@ public final class PluginManager {
     }
 
     public void ensureLoaded() {
+        ensureBundled();
         long s = stamp(pluginFile());
         if (plugin != null && s == loadedStamp) return;
         reload();
+    }
+
+    /**
+     * 把 APK assets 里自带的 plugin.dex / soa*.dex 复制到外部插件目录。
+     * 市场版第一次安装后就能直接用，不用用户 adb push。
+     * plugin.dex 长度变了就覆盖（壳更新时带新插件）；soa dex 只在缺失时复制。
+     */
+    private void ensureBundled() {
+        File ext = ctx.getExternalFilesDir(null);
+        if (ext == null) return;
+        try {
+            String[] names = ctx.getAssets().list("");
+            if (names == null) return;
+            for (String n : names) {
+                if (n == null || !n.endsWith(".dex")) continue;
+                if (!n.equals(PLUGIN_NAME) && !n.startsWith("soa")) continue;
+                File dst = new File(ext, n);
+                if (dst.exists() && dst.length() > 0) {
+                    if (!n.equals(PLUGIN_NAME)) continue;
+                    long alen = -1;
+                    try {
+                        alen = ctx.getAssets().openFd(n).getLength();
+                    } catch (Throwable ignored) {
+                    }
+                    if (alen <= 0 || dst.length() == alen) continue;
+                }
+                try (java.io.InputStream in = ctx.getAssets().open(n);
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+                    byte[] buf = new byte[1 << 16];
+                    int r;
+                    while ((r = in.read(buf)) > 0) out.write(buf, 0, r);
+                }
+                Log.i(TAG, "bundled asset copied: " + n + " (" + dst.length() + " bytes)");
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "ensureBundled: " + t);
+        }
     }
 
     public void reload() {
