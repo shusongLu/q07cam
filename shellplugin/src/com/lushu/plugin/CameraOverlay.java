@@ -6,14 +6,14 @@ import android.util.Log;
 import android.view.Gravity;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
-import android.view.View;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 
 /**
- * 打灯弹窗：全屏覆盖层里放一个 SurfaceView，直接接 RTSP 播放器。
+ * 侧摄像头窗口。
  *
- * 只在打灯时出现，镜像显示，离开时隐藏（播放器保活，下次秒开）。
+ * 预连方式与 carapp 一致：窗口常驻但 **alpha=0.004 + 64x36**（肉眼不可见），
+ * Surface 一直存活 → 解码器持续出帧；打灯时把窗口放大、透明度拉回 1，秒出画面。
  */
 public class CameraOverlay {
 
@@ -24,19 +24,33 @@ public class CameraOverlay {
     private static final String URL_LEFT = "rtsp://172.16.6.26:8888/lt";
     private static final String URL_RIGHT = "rtsp://172.16.6.26:8888/rt";
 
+    private static final float HIDDEN_ALPHA = 0.004f;
+    private static final int HIDDEN_W = 64;
+    private static final int HIDDEN_H = 36;
+    private static final int SHOWN_W = 960;
+    private static final int SHOWN_H = 540;
+
     private final Context ctx;
     private final WindowManager wm;
 
     private FrameLayout root;
     private SurfaceView surface;
     private Q07RtspPlayer player;
+    private WindowManager.LayoutParams lp;
     private boolean added;
     private int currentSide;
     private boolean surfaceReady;
+    private boolean visible;
+    private boolean mirror = true;
 
     public CameraOverlay(Context ctx) {
         this.ctx = ctx;
         this.wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+    }
+
+    public void setMirror(boolean on) {
+        mirror = on;
+        if (surface != null) surface.setScaleX(on ? -1f : 1f);
     }
 
     private void ensureViews() {
@@ -45,11 +59,9 @@ public class CameraOverlay {
         root.setBackgroundColor(0xFF000000);
 
         surface = new SurfaceView(ctx);
-        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
-        root.addView(surface, lp);
-        // 镜像
-        surface.setScaleX(-1f);
+        surface.setScaleX(mirror ? -1f : 1f);
+        root.addView(surface, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         surface.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
@@ -69,9 +81,30 @@ public class CameraOverlay {
         });
     }
 
+    private void addWindow() {
+        if (added) return;
+        try {
+            lp = new WindowManager.LayoutParams(
+                    HIDDEN_W, HIDDEN_H,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.END;
+            lp.x = 40;
+            lp.y = 40;
+            root.setAlpha(HIDDEN_ALPHA);
+            wm.addView(root, lp);
+            added = true;
+            Log.i(TAG, "camera window added (hidden)");
+        } catch (Throwable t) {
+            Log.e(TAG, "addWindow", t);
+        }
+    }
+
     private void startPlayer(final int side) {
         if (!surfaceReady) return;
-        // RTSP 握手是网络操作，必须离开主线程
         new Thread(() -> {
             try {
                 if (player != null) {
@@ -92,38 +125,57 @@ public class CameraOverlay {
         }, "q07-cam-start").start();
     }
 
+    /** 预连：建窗口但保持透明隐藏，持续收流。 */
+    public void preconnect(int side) {
+        if (side == 0) {
+            hide();
+            return;
+        }
+        ensureViews();
+        addWindow();
+        if (currentSide != side) {
+            currentSide = side;
+            startPlayer(side);
+        }
+        if (!visible) applyHidden();
+    }
+
+    private void applyHidden() {
+        if (lp == null) return;
+        visible = false;
+        try {
+            lp.width = HIDDEN_W;
+            lp.height = HIDDEN_H;
+            root.setAlpha(HIDDEN_ALPHA);
+            if (added) wm.updateViewLayout(root, lp);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void applyShown() {
+        if (lp == null) return;
+        visible = true;
+        try {
+            lp.width = SHOWN_W;
+            lp.height = SHOWN_H;
+            root.setAlpha(1f);
+            if (added) wm.updateViewLayout(root, lp);
+        } catch (Throwable ignored) {
+        }
+    }
+
     public void show(int side) {
         if (side == 0) {
             hide();
             return;
         }
         ensureViews();
-        if (!added) {
-            try {
-                WindowManager.LayoutParams p = new WindowManager.LayoutParams(
-                        960, 540,
-                        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                                | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-                        PixelFormat.TRANSLUCENT);
-            p.gravity = Gravity.TOP | Gravity.END;
-            p.x = 40;
-            p.y = 40;
-            wm.addView(root, p);
-            added = true;
-            root.setVisibility(View.VISIBLE);
-            Log.i(TAG, "camera overlay added");
-            } catch (Throwable t) {
-                Log.e(TAG, "add overlay failed", t);
-                return;
-            }
-        }
-        root.setVisibility(View.VISIBLE);
-        root.bringToFront();
+        addWindow();
         if (currentSide != side) {
             currentSide = side;
             startPlayer(side);
         }
+        applyShown();
     }
 
     public void hide() {
@@ -131,8 +183,15 @@ public class CameraOverlay {
             currentSide = 0;
             return;
         }
-        root.setVisibility(View.GONE);
-        currentSide = 0;
+        applyHidden();
+    }
+
+    public long frames() {
+        return player == null ? -1 : player.frames();
+    }
+
+    public boolean isPlaying() {
+        return player != null && player.isPlaying();
     }
 
     public void release() {
