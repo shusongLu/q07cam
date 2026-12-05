@@ -52,9 +52,10 @@ public class CameraOverlay {
         TextureView texture;
         TextView closeBtn, resizeBtn;
         Surface surface;
-        Q07RtspPlayer player;
+        volatile Q07RtspPlayer player;
         WindowManager.LayoutParams lp;
-        boolean added, surfaceReady, visible;
+        boolean added, surfaceReady;
+        volatile boolean visible;
         String mirror = "h";
 
         Side(int idx) { this.idx = idx; }
@@ -70,7 +71,7 @@ public class CameraOverlay {
     private final Side right = new Side(SIDE_RIGHT);
 
     private int camW, camH, camX, camY;
-    private boolean dismissed;
+    private volatile boolean dismissed;
 
     public CameraOverlay(Context ctx, SharedPreferences sp) {
         this.ctx = ctx;

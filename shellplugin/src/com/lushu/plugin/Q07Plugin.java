@@ -94,7 +94,10 @@ public class Q07Plugin implements Plugin {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean running;
     private Thread worker;
+    private Thread turnWorker;
     private BroadcastReceiver simReceiver;
+    private BroadcastReceiver screenReceiver;
+    private volatile boolean screenOn = true;
 
     // ---------------- 数据 ----------------
     private volatile float speed;
@@ -119,7 +122,7 @@ public class Q07Plugin implements Plugin {
     private Switch swPanel, swEdit, swCamera, swBoot;
     private RadioGroup rgPre;
     private String preconnect = "both";
-    private int delayMs;
+    private volatile int delayMs;
 
     private String themeMode = THEME_SYSTEM;
     private boolean darkNow;
@@ -136,7 +139,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public String version() {
-        return "3.0-full";
+        return "3.2-screen";
     }
 
     // ================================================================ 生命周期
@@ -158,6 +161,13 @@ public class Q07Plugin implements Plugin {
         migratePrefs();
         resolveTheme();
         applyPalette();
+
+        try {
+            android.os.PowerManager pm =
+                    (android.os.PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+            screenOn = pm == null || pm.isInteractive();
+        } catch (Throwable ignored) {
+        }
 
         camera = new CameraOverlay(ctx, sp);
         panel = new FloatingPanel(ctx, sp);
@@ -181,9 +191,38 @@ public class Q07Plugin implements Plugin {
         } catch (Throwable ignored) {
         }
 
+        // 闭锁/解锁：灭屏释放摄像头，亮屏自动重连预连
+        try {
+            screenReceiver = new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent i) {
+                    String a = i == null ? null : i.getAction();
+                    if (Intent.ACTION_SCREEN_OFF.equals(a)) {
+                        screenOn = false;
+                        Log.i(TAG, "screen off: release cameras");
+                        camera.hide();
+                        camera.release();
+                    } else if (Intent.ACTION_SCREEN_ON.equals(a)
+                            || Intent.ACTION_USER_PRESENT.equals(a)) {
+                        if (!screenOn) {
+                            screenOn = true;
+                            Log.i(TAG, "screen on: preconnect cameras");
+                            camera.reloadLayout();
+                            camera.preconnect(preconnectMask());
+                        }
+                    }
+                }
+            };
+            IntentFilter sf = new IntentFilter();
+            sf.addAction(Intent.ACTION_SCREEN_OFF);
+            sf.addAction(Intent.ACTION_SCREEN_ON);
+            sf.addAction(Intent.ACTION_USER_PRESENT);
+            ctx.registerReceiver(screenReceiver, sf);
+        } catch (Throwable ignored) {
+        }
+
         if (sp.getBoolean("panel", true)) panel.show();
         restoreAux();
-        if (sp.getBoolean("boot", true)) camera.preconnect(preconnectMask());
+        if (sp.getBoolean("boot", true) && screenOn) camera.preconnect(preconnectMask());
 
         // 媒体回调
         try {
@@ -203,6 +242,7 @@ public class Q07Plugin implements Plugin {
         running = true;
         worker = new Thread(this::loop, "q07-data");
         worker.start();
+        startTurnWorker();
         Log.i(TAG, "plugin created v" + version());
     }
 
@@ -218,6 +258,7 @@ public class Q07Plugin implements Plugin {
             worker = new Thread(this::loop, "q07-data");
             worker.start();
         }
+        startTurnWorker();
     }
 
     @Override
@@ -233,10 +274,16 @@ public class Q07Plugin implements Plugin {
         running = false;
         if (worker != null) worker.interrupt();
         worker = null;
+        if (turnWorker != null) turnWorker.interrupt();
+        turnWorker = null;
         soa = null;
         if (simReceiver != null) {
             try { ctx.unregisterReceiver(simReceiver); } catch (Throwable ignored) {}
             simReceiver = null;
+        }
+        if (screenReceiver != null) {
+            try { ctx.unregisterReceiver(screenReceiver); } catch (Throwable ignored) {}
+            screenReceiver = null;
         }
         if (camera != null) camera.release();
         if (panel != null) panel.release();
@@ -1119,16 +1166,78 @@ public class Q07Plugin implements Plugin {
     private void loop() {
         while (running) {
             try {
+                if (!screenOn) {
+                    Thread.sleep(500);
+                    continue;
+                }
                 if (soa == null) initSoa();
                 if (soaReady) poll();
                 camFrames = camera == null ? -1 : camera.frames();
-                handleTurn();
                 ui.post(this::render);
             } catch (Throwable t) {
                 Log.w(TAG, "loop: " + t);
             }
             try {
                 Thread.sleep(500);
+            } catch (InterruptedException e) {
+                return;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- 转向灯高频线程
+
+    private long lastOnAt, lastTurnOnAt;
+    private int lastOnTurn;
+    private long flashInterval = 800L;
+    private int lastRawTurn = -1;
+
+    private void startTurnWorker() {
+        if (turnWorker != null && turnWorker.isAlive()) return;
+        turnWorker = new Thread(this::turnLoop, "q07-turn");
+        turnWorker.start();
+    }
+
+    /**
+     * 转向灯单独用高频线程读（只读 1 个属性，约 20ms 一次 HIDL 往返），
+     * 把发现延迟从 500ms 压到约 90ms；数据轮询继续 500ms 跑其他属性。
+     */
+    private void turnLoop() {
+        while (running) {
+            try {
+                if (!screenOn) {
+                    Thread.sleep(500);
+                    continue;
+                }
+                if (soa != null && soaReady) {
+                    int[] a = read(ID_TURN_LI);
+                    if (a != null) {
+                        int raw = (a.length > 0 && a[0] == 1) ? 1
+                                : ((a.length > 1 && a[1] == 1) ? 2 : 0);
+                        long now = System.currentTimeMillis();
+                        if (raw != 0) {
+                            if (lastTurnOnAt > 0) {
+                                long d = now - lastTurnOnAt;
+                                if (d > 200 && d < 4000) flashInterval = d;
+                            }
+                            lastTurnOnAt = now;
+                            lastOnAt = now;
+                            lastOnTurn = raw;
+                        }
+                        // 闪烁去抖：灭灯后保持 0.9~2.5 秒，避免跟着双闪一开一关
+                        long hold = Math.max(900L, Math.min(2500L, (long) (flashInterval * 1.7)));
+                        turn = (now - lastOnAt < hold) ? lastOnTurn : 0;
+                        if (raw != lastRawTurn) {
+                            lastRawTurn = raw;
+                            Log.i(TAG, "turn raw=" + raw + " eff=" + turn + " flash=" + flashInterval);
+                        }
+                        handleTurn();
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+            try {
+                Thread.sleep(90L);
             } catch (InterruptedException e) {
                 return;
             }
@@ -1163,9 +1272,6 @@ public class Q07Plugin implements Plugin {
         }
         if ((a = read(ID_REEV_OPER)) != null) {
             for (int i = 0; i < reev.length && i < a.length; i++) reev[i] = a[i];
-        }
-        if ((a = read(ID_TURN_LI)) != null) {
-            turn = (a.length > 0 && a[0] == 1) ? 1 : ((a.length > 1 && a[1] == 1) ? 2 : 0);
         }
     }
 
