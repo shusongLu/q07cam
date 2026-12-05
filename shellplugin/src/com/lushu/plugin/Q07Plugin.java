@@ -1,6 +1,9 @@
 package com.lushu.plugin;
 
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -48,6 +51,9 @@ public class Q07Plugin implements Plugin {
 
     private static final String[] TABS = {"数据", "悬浮窗", "摄像头", "副驾屏", "设置"};
 
+    /** 这块屏 2560x1600 @160dpi（1dp=1px），整体放大一点才好看。 */
+    private static final float SCALE = 1.7f;
+
     private Host host;
     private Context ctx;
     private SharedPreferences sp;
@@ -64,6 +70,7 @@ public class Q07Plugin implements Plugin {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private volatile boolean running;
     private Thread worker;
+    private BroadcastReceiver simReceiver;
 
     // 数据
     private volatile int speed, gear, soc, range, odo, bcu, bus, cur, rpm, turn, vcu;
@@ -89,7 +96,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public String version() {
-        return "2.0-ui";
+        return "2.1-cam";
     }
 
     @Override
@@ -101,9 +108,23 @@ public class Q07Plugin implements Plugin {
         mirror = sp.getBoolean("mirror", true);
         delayMs = sp.getInt("delay", 1500);
 
-        camera = new CameraOverlay(ctx);
+        camera = new CameraOverlay(ctx, sp);
         camera.setMirror(mirror);
         panel = new FloatingPanel(ctx);
+
+        // 调试：模拟打灯（后台线程调用，和真实转向灯走同一条路径）。
+        // adb shell am broadcast -a com.lushu.q07shell.SIMCAM --ei side 2
+        try {
+            simReceiver = new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent i) {
+                    final int side = i.getIntExtra("side", CameraOverlay.SIDE_RIGHT);
+                    Log.i(TAG, "SIMCAM side=" + side);
+                    new Thread(() -> camera.show(side), "q07-simcam").start();
+                }
+            };
+            ctx.registerReceiver(simReceiver, new IntentFilter("com.lushu.q07shell.SIMCAM"));
+        } catch (Throwable ignored) {
+        }
 
         buildUi(container);
 
@@ -150,6 +171,10 @@ public class Q07Plugin implements Plugin {
         if (worker != null) worker.interrupt();
         worker = null;
         soa = null;
+        if (simReceiver != null) {
+            try { ctx.unregisterReceiver(simReceiver); } catch (Throwable ignored) {}
+            simReceiver = null;
+        }
         if (camera != null) camera.release();
         if (panel != null) panel.release();
         dismissPresentation();
@@ -158,14 +183,14 @@ public class Q07Plugin implements Plugin {
     // ---------------------------------------------------------------- UI 骨架
 
     private int dp(float v) {
-        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
-                ctx.getResources().getDisplayMetrics());
+        return (int) (TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v,
+                ctx.getResources().getDisplayMetrics()) * SCALE);
     }
 
     private TextView tv(String text, float size, int color, boolean bold) {
         TextView t = new TextView(ctx);
         t.setText(text);
-        t.setTextSize(size);
+        t.setTextSize(size * SCALE);
         t.setTextColor(color);
         if (bold) t.setTypeface(Typeface.DEFAULT_BOLD);
         t.setPadding(0, dp(3), 0, dp(3));
@@ -329,6 +354,21 @@ public class Q07Plugin implements Plugin {
             if (!on) camera.hide();
         });
         sw.addView(swCamera);
+        LinearLayout pv = new LinearLayout(ctx);
+        pv.setOrientation(LinearLayout.HORIZONTAL);
+        Button bL = new Button(ctx);
+        bL.setText("预览左侧");
+        bL.setOnClickListener(v -> camera.show(CameraOverlay.SIDE_LEFT));
+        Button bR = new Button(ctx);
+        bR.setText("预览右侧");
+        bR.setOnClickListener(v -> camera.show(CameraOverlay.SIDE_RIGHT));
+        Button bC = new Button(ctx);
+        bC.setText("关闭");
+        bC.setOnClickListener(v -> camera.hide());
+        pv.addView(bL);
+        pv.addView(bR);
+        pv.addView(bC);
+        sw.addView(pv);
         page.addView(sw);
 
         LinearLayout cam = card("侧摄像头预连");
@@ -592,7 +632,11 @@ public class Q07Plugin implements Plugin {
     private void handleTurn() {
         if (!sp.getBoolean("camera", true)) return;
         if (turn == lastTurn) {
-            if (turn == 0 && delayOk()) camera.hide();
+            // 灭灯延迟到点后只隐藏一次；不重置 turnOffAt 会导致之后每次循环都把画面关掉
+            if (turn == 0 && turnOffAt > 0 && delayOk()) {
+                turnOffAt = 0;
+                camera.hide();
+            }
             return;
         }
         lastTurn = turn;
