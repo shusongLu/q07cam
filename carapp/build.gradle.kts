@@ -35,8 +35,8 @@ android {
         applicationId = "com.changan.acscenter"
         minSdk = 30
         targetSdk = 30
-        versionCode = 32
-        versionName = "3.3"
+        versionCode = 33
+        versionName = "3.4"
 
         ndk {
             abiFilters += "arm64-v8a"
