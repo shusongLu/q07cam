@@ -35,6 +35,29 @@ public class MainActivity extends Activity {
         return current;
     }
 
+    /** 危险级车控权限（可运行时申请）：功率/能量；其余车控权限是签名级，市场版拿不到。 */
+    private static final String[] CAR_RUNTIME_PERMS = {
+            "android.car.permission.CAR_SPEED",
+            "android.car.permission.CAR_ENERGY"
+    };
+
+    private void requestCarPerms() {
+        try {
+            java.util.ArrayList<String> need = new java.util.ArrayList<>();
+            for (String p : CAR_RUNTIME_PERMS) {
+                if (checkSelfPermission(p) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    need.add(p);
+                }
+            }
+            if (!need.isEmpty()) {
+                requestPermissions(need.toArray(new String[0]), 1001);
+                Log.i("Q07Shell", "request car perms: " + need);
+            }
+        } catch (Throwable t) {
+            Log.w("Q07Shell", "request car perms: " + t);
+        }
+    }
+
     public static void reloadNow() {
         MainActivity a = current;
         if (a != null && a.plugins != null) {
@@ -54,6 +77,7 @@ public class MainActivity extends Activity {
             registerReceiver(screenReceiver, new IntentFilter(Intent.ACTION_SCREEN_OFF));
         } catch (Throwable ignored) {
         }
+        requestCarPerms();
     }
 
     @Override

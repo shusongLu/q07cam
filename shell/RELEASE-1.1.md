@@ -22,6 +22,10 @@
 - **通用插件事件入口**：新增 `PluginReceiver`（action `com.lushu.q07shell.PLUGIN_EVENT`），
   收到广播先 `ensureLoaded()`，再转给 `Plugin.onHostEvent(action, intent)`（默认空实现，
   旧插件不受影响）。以后插件要闹钟/广播唤醒，不用再改壳。
+- **车控权限**：47 个 `android.car.permission.*` + 4 个 `zone.permission.*` 全部已声明
+  （包含 `INTERNAL_SYSTEM_WINDOW`、`MEDIA_CONTENT_CONTROL`）。新增首次打开时运行时申请
+  危险级车控权限 `CAR_SPEED` / `CAR_ENERGY`；其余车控权限是签名级，市场签名无法获得，
+  只能平台签名安装。
 - **权限无新增**，manifest 权限与 1.0 完全一致；仅版本号、组件回调和上述扩展。
 
 ## 打包信息
@@ -33,7 +37,7 @@
 | versionName | `1.1` |
 | 签名 | `CN=q07battery`，SHA-256 `11d9e2c984074a23b3e085d2a97bb036d29e2004ba30e167c265191d9126b43e` |
 | APK | `shell/build/outputs/apk/release/shell-release.apk` |
-| SHA-256 | `8C8660CF3A302E49BF8CF4DB18D11CC8BB5D8DC192AB62B494A86C9F54B4E448` |
+| SHA-256 | `A40265D20C65DFFF65E81141D173F77A2E6B782CA51C8FF38AD11422ACAF3283` |
 
 ## 安装后验证
 
