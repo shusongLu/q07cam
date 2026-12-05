@@ -25,4 +25,11 @@ public interface Plugin {
     void onPause();
 
     void onDestroy();
+
+    /**
+     * 1.1+ 的宿主事件通道：壳收到 PluginReceiver 的广播时转发进来。
+     * 旧插件不用实现（default 空实现），新插件可以按 action 处理。
+     */
+    default void onHostEvent(String action, android.content.Intent intent) {
+    }
 }

@@ -1,7 +1,12 @@
 package com.lushu.q07shell;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.os.Bundle;
+import android.util.Log;
 import android.widget.FrameLayout;
 
 /**
@@ -14,6 +19,21 @@ public class MainActivity extends Activity {
 
     private FrameLayout container;
     private PluginManager plugins;
+
+    /** 闭锁/熄屏时自动收起界面，避免解锁被系统恢复出来（插件/服务不受影响）。 */
+    private final BroadcastReceiver screenReceiver = new BroadcastReceiver() {
+        @Override public void onReceive(Context c, Intent i) {
+            String a = i == null ? null : i.getAction();
+            if (Intent.ACTION_SCREEN_OFF.equals(a)) {
+                Log.i("Q07Shell", "screen off: finish UI");
+                finish();
+            }
+        }
+    };
+
+    public static MainActivity current() {
+        return current;
+    }
 
     public static void reloadNow() {
         MainActivity a = current;
@@ -30,6 +50,10 @@ public class MainActivity extends Activity {
         plugins = PluginManager.get(this);
         plugins.attach(container);
         ShellService.start(this);
+        try {
+            registerReceiver(screenReceiver, new IntentFilter(Intent.ACTION_SCREEN_OFF));
+        } catch (Throwable ignored) {
+        }
     }
 
     @Override
@@ -51,6 +75,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (current == this) current = null;
+        try { unregisterReceiver(screenReceiver); } catch (Throwable ignored) {}
         if (plugins != null) plugins.detach();
         super.onDestroy();
     }

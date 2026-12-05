@@ -1,6 +1,10 @@
 package com.lushu.q07shell;
 
+import android.app.Activity;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
+import android.provider.Settings;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
@@ -251,6 +255,18 @@ public final class PluginManager {
         }
     }
 
+    /** 把外部事件转给插件（PluginReceiver / 1.1+）。会先把插件加载起来。 */
+    public void deliverEvent(String action, Intent intent) {
+        ensureLoaded();
+        Plugin p = plugin;
+        if (p == null) return;
+        try {
+            p.onHostEvent(action, intent);
+        } catch (Throwable t) {
+            Log.w(TAG, "onHostEvent " + action + ": " + t);
+        }
+    }
+
     // ---------------------------------------------------------------- fallback
 
     private void showFallback() {
@@ -312,6 +328,102 @@ public final class PluginManager {
         @Override
         public com.lushu.q07shell.api.Notify notifications() {
             return notify;
+        }
+
+        @Override
+        public int hostApi() {
+            return 1;
+        }
+
+        @Override
+        public Activity activity() {
+            return MainActivity.current();
+        }
+
+        @Override
+        public Object invoke(String op, Object arg) {
+            if (op == null) return null;
+            try {
+                switch (op) {
+                    case "activity":
+                        return MainActivity.current();
+                    case "finishUi": {
+                        final Activity a = MainActivity.current();
+                        if (a != null) a.runOnUiThread(a::finish);
+                        return a != null;
+                    }
+                    case "startActivity": {
+                        if (arg instanceof Intent) {
+                            Intent i = (Intent) arg;
+                            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            ctx.startActivity(i);
+                            return true;
+                        }
+                        return false;
+                    }
+                    case "openOverlaySettings": {
+                        ctx.startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:" + ctx.getPackageName()))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                        return true;
+                    }
+                    case "openNotificationSettings": {
+                        ctx.startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                        return true;
+                    }
+                    case "openAccessibilitySettings": {
+                        ctx.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                        return true;
+                    }
+                    case "openAppDetails": {
+                        ctx.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + ctx.getPackageName()))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                        return true;
+                    }
+                    case "canDrawOverlays":
+                        return Settings.canDrawOverlays(ctx);
+                    case "isInteractive": {
+                        android.os.PowerManager pm =
+                                (android.os.PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                        return pm != null && pm.isInteractive();
+                    }
+                    case "requestIgnoreBattery": {
+                        ctx.startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                Uri.parse("package:" + ctx.getPackageName()))
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+                        return true;
+                    }
+                    case "startService":
+                        ShellService.start(ctx);
+                        return true;
+                    case "reload":
+                        requestReload();
+                        return true;
+                    case "ensureLoaded":
+                        ensureLoaded();
+                        return true;
+                    case "packageName":
+                        return ctx.getPackageName();
+                    case "pluginDir":
+                        return pluginDir();
+                    case "hostApi":
+                        return 1;
+                    case "toast":
+                        if (arg != null) toast(String.valueOf(arg));
+                        return true;
+                    case "log":
+                        if (arg != null) log(String.valueOf(arg));
+                        return true;
+                    default:
+                        return null;
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "invoke " + op + ": " + t);
+                return null;
+            }
         }
     };
 
