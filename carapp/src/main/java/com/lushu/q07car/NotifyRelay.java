@@ -1,6 +1,9 @@
 package com.lushu.q07car;
 
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.os.Build;
 import android.service.notification.NotificationListenerService;
 import android.util.Log;
@@ -11,16 +14,61 @@ import android.util.Log;
  * 车机在关屏时会 force-stop 第三方应用，之后开机广播、静态接收器、START_STICKY、
  * Alarm/Job 全部失效；唯一还会被系统重新绑定的系统服务是通知监听。
  *
- * 所以监听一连接就把 OverlayService（悬浮窗/摄像头预连）拉起来，
- * 锁车解锁后不用手动打开 carapp。
+ * 两种锁车情况都要覆盖：
+ *   1. 进程被杀：系统重绑通知监听 → onListenerConnected → 拉起 OverlayService
+ *   2. 进程还活着：OverlayService 自己在 SCREEN_OFF 时 stopSelf() 了 →
+ *      监听服务里注册的运行时接收器收到 SCREEN_ON / USER_PRESENT → 重新拉起
+ *
+ * 注意：SCREEN_ON / USER_PRESENT 是隐式广播，manifest 接收器在 Android 8+ 收不到；
+ * 必须用运行时注册（本类），只要监听服务在，进程就在。
  */
 public class NotifyRelay extends NotificationListenerService {
 
     private static final String TAG = "Q07Car";
 
+    private BroadcastReceiver screenReceiver;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        screenReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context c, Intent i) {
+                String a = i == null ? null : i.getAction();
+                if (Intent.ACTION_SCREEN_ON.equals(a)
+                        || Intent.ACTION_USER_PRESENT.equals(a)) {
+                    Log.i(TAG, "listener: " + a + " → ensure OverlayService");
+                    ensureOverlay();
+                }
+            }
+        };
+        try {
+            IntentFilter f = new IntentFilter();
+            f.addAction(Intent.ACTION_SCREEN_ON);
+            f.addAction(Intent.ACTION_USER_PRESENT);
+            registerReceiver(screenReceiver, f);
+        } catch (Throwable t) {
+            Log.w(TAG, "listener: register screen receiver failed: " + t);
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        try {
+            if (screenReceiver != null) unregisterReceiver(screenReceiver);
+        } catch (Throwable ignored) {
+        }
+        screenReceiver = null;
+        super.onDestroy();
+    }
+
     @Override
     public void onListenerConnected() {
         Log.i(TAG, "notification listener connected");
+        ensureOverlay();
+    }
+
+    private void ensureOverlay() {
         if (!Prefs.getBool(this, Prefs.KEY_BOOT, true)) {
             Log.i(TAG, "listener: boot 自启已关闭，跳过");
             return;
