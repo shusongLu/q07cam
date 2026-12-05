@@ -139,7 +139,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public String version() {
-        return "3.2-screen";
+        return "3.3-diag";
     }
 
     // ================================================================ 生命周期
@@ -178,16 +178,37 @@ public class Q07Plugin implements Plugin {
 
         buildUi(container);
 
-        // 调试：模拟打灯（后台线程调用，和真实转向灯走同一条路径）
+        // 调试：模拟打灯 / 模拟转向灯状态（后台线程调用，和真实路径一致）
         try {
             simReceiver = new BroadcastReceiver() {
                 @Override public void onReceive(Context c, Intent i) {
+                    String action = i == null ? "" : String.valueOf(i.getAction());
+                    if (action.endsWith(".SIMTURN")) {
+                        final int t = i.getIntExtra("turn", 2);
+                        Log.i(TAG, "SIMTURN turn=" + t);
+                        new Thread(() -> {
+                            long now = System.currentTimeMillis();
+                            if (t == 0) {
+                                lastOnAt = now - 6000;
+                            } else {
+                                lastOnAt = now;
+                                lastOnTurn = t;
+                            }
+                            turn = t;
+                            lastTurn = -1;
+                            handleTurn();
+                        }, "q07-simturn").start();
+                        return;
+                    }
                     final int side = i.getIntExtra("side", CameraOverlay.SIDE_RIGHT);
                     Log.i(TAG, "SIMCAM side=" + side);
                     new Thread(() -> camera.show(side), "q07-simcam").start();
                 }
             };
-            ctx.registerReceiver(simReceiver, new IntentFilter("com.lushu.q07shell.SIMCAM"));
+            IntentFilter simf = new IntentFilter();
+            simf.addAction("com.lushu.q07shell.SIMCAM");
+            simf.addAction("com.lushu.q07shell.SIMTURN");
+            ctx.registerReceiver(simReceiver, simf);
         } catch (Throwable ignored) {
         }
 
@@ -206,6 +227,7 @@ public class Q07Plugin implements Plugin {
                         if (!screenOn) {
                             screenOn = true;
                             Log.i(TAG, "screen on: preconnect cameras");
+                            camera.clearDismiss();
                             camera.reloadLayout();
                             camera.preconnect(preconnectMask());
                         }
@@ -1216,10 +1238,13 @@ public class Q07Plugin implements Plugin {
                                 : ((a.length > 1 && a[1] == 1) ? 2 : 0);
                         long now = System.currentTimeMillis();
                         if (raw != 0) {
-                            if (lastTurnOnAt > 0) {
-                                long d = now - lastTurnOnAt;
-                                if (d > 200 && d < 4000) flashInterval = d;
+                            long gap = lastTurnOnAt > 0 ? now - lastTurnOnAt : -1;
+                            if (gap > 1200) {
+                                // 上一次打灯已经过去一段时间：算新的一次，解除 ✕ 的"本周期不弹"
+                                camera.clearDismiss();
+                                lastTurn = -1;
                             }
+                            if (gap > 200 && gap < 1200) flashInterval = gap;
                             lastTurnOnAt = now;
                             lastOnAt = now;
                             lastOnTurn = raw;
@@ -1296,7 +1321,9 @@ public class Q07Plugin implements Plugin {
             turnOffAt = System.currentTimeMillis() + delayMs;
         } else {
             turnOffAt = 0;
-            if (!camera.isDismissed()) {
+            boolean dis = camera.isDismissed();
+            Log.i(TAG, "handleTurn show side=" + turn + " dismissed=" + dis);
+            if (!dis) {
                 camera.show(turn == 1 ? CameraOverlay.SIDE_LEFT : CameraOverlay.SIDE_RIGHT);
             }
         }
