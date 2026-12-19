@@ -632,3 +632,9 @@ new Thread(() -> Native.attachSurface(1, 250, 220, null, null)).start();
 - 自动转向路径（`SIMTURN turn=2`）同样走 `HudProxyVpnService.start` + composite view1 + bridge，
   停止时随 `HudTestPush.stop()` 自动关闭桥接并恢复。
 
+### 11.4 HUD 页原车流劫持开关（MODE_SNIFF）
+
+- `HudProxyVpnService` 增加 `startSniff(ctx)` / `MODE_SNIFF`：同样用 tun0 占用 `172.16.119.2` 并监听本地 10002，但 sink 不再是丢弃，而是把 native 的 WebSocket 字节流原样转发到真实 HUD（`openUpstream()`），同时用 `WsSniffParser` 解析下行帧。
+- `Q07Plugin` HUD 页顶部新增「原车 HUD 流劫持」开关 + 预览框；打开开关自动停掉我方 composite 推流，关闭后 `accept_local=0`、tun0 关闭、native 重新直连真实 HUD。
+- 2026-12-19 实车验证：原车流只有 `cmd=3` RGB565 `250×220`（6+250×220×2=110006 B，约 20fps）的 SR/车道 3D 画面帧，另有 `cmd=0` 空包和 WS PING；预览框实时显示该原始帧，4s 左右转发约 55MB，日志 `sniff sink closed bytes=...`，关闭后 `accept_local=0`、无 tun0、native 直连恢复。
+- HUD 上其他文字/图标（车速、转向等）不走 10002 这条数据流，因此劫持该流只能拿到 250×220 的 SR 画面。

@@ -7,9 +7,13 @@ import android.os.Bundle;
 
 /** One-time VPN consent prompt for HudProxyVpnService. */
 public class HudVpnConsentActivity extends Activity {
+    private int pendingMode = HudProxyVpnService.MODE_COMPOSITE;
+
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
         try {
+            Intent cur = getIntent();
+            if (cur != null) pendingMode = cur.getIntExtra("mode", HudProxyVpnService.MODE_COMPOSITE);
             Intent prep = VpnService.prepare(this);
             if (prep != null) {
                 startActivityForResult(prep, 1);
@@ -29,7 +33,7 @@ public class HudVpnConsentActivity extends Activity {
 
     private void startBridge() {
         try {
-            HudProxyVpnService.start(this);
+            HudProxyVpnService.start(this, pendingMode);
         } catch (Throwable ignored) {
         }
     }

@@ -15,6 +15,7 @@ import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
@@ -389,6 +390,9 @@ public class Q07Plugin implements Plugin {
     private TextView tvHudStatus;
     private HudPreviewView hudPreview;
     private TextView hudPreviewHint;
+    private Switch swHudSniff;
+    private TextView tvHudSniff;
+    private volatile boolean syncingSniffSwitch;
     private String hudStatusText = "未开始";
     private boolean hudDebugAuto;
     private boolean hudDebugManual;
@@ -921,7 +925,7 @@ public class Q07Plugin implements Plugin {
         hudAutoOffAt = 0;
         HudCameraPush.stop();
         HudTestPush.stop();
-        HudTestPush.setFrameListener(null);
+        HudProxyVpnService.setSniffListener(null);
         suppressNaviHud(false);
         if (camera != null) camera.release();
         if (panel != null) panel.release();
@@ -1202,7 +1206,7 @@ public class Q07Plugin implements Plugin {
             tabViews[i].setBackground(on ? round(cAccent, 0, 11) : round(Color.TRANSPARENT, 0, 11));
         }
         if (idx == 5) {
-            try { HudTestPush.replayPreview(); } catch (Throwable ignored) {}
+            try { HudProxyVpnService.replaySniff(); } catch (Throwable ignored) {}
         }
         syncApiPolling();
         syncBackCatcher();
@@ -3373,17 +3377,31 @@ public class Q07Plugin implements Plugin {
         private Bitmap bmp;
         private byte[] upright;
         private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private float aspect = 250f / 220f;
+        private final float maxHeightPx;
 
         HudPreviewView(Context c) {
             super(c);
             setBackgroundColor(Color.BLACK);
+            android.util.DisplayMetrics dm = c.getResources().getDisplayMetrics();
+            maxHeightPx = Math.max(180f,
+                    Math.min(520f * dm.density, dm.heightPixels * 0.5f));
         }
 
         @Override protected void onMeasure(int widthSpec, int heightSpec) {
             int w = View.MeasureSpec.getSize(widthSpec);
             if (View.MeasureSpec.getMode(widthSpec) == View.MeasureSpec.UNSPECIFIED || w <= 0) w = 753;
-            int h = Math.max(1, Math.round(w * 254f / 753f));
+            int h = Math.max(1, Math.round(w / aspect));
+            int maxH = Math.max(1, Math.round(maxHeightPx));
+            if (h > maxH) h = maxH;
             setMeasuredDimension(w, h);
+        }
+
+        private void updateAspect(float a) {
+            if (a > 0.05f && a < 20f && Math.abs(a - aspect) > 0.001f) {
+                aspect = a;
+                requestLayout();
+            }
         }
 
         void setFrame(byte[] data, int w, int h) {
@@ -3391,7 +3409,8 @@ public class Q07Plugin implements Plugin {
             int row = w * 2;
             if (data.length < 6 + row * h) return;
             try {
-                if (bmp == null || bmp.getWidth() != w || bmp.getHeight() != h) {
+                if (bmp == null || bmp.getWidth() != w || bmp.getHeight() != h
+                        || bmp.getConfig() != Bitmap.Config.RGB_565) {
                     if (bmp != null) bmp.recycle();
                     bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
                 }
@@ -3400,9 +3419,21 @@ public class Q07Plugin implements Plugin {
                     System.arraycopy(data, 6 + (h - 1 - y) * row, upright, y * row, row);
                 }
                 bmp.copyPixelsFromBuffer(ByteBuffer.wrap(upright));
+                updateAspect(w / (float) h);
                 invalidate();
             } catch (Throwable ignored) {
             }
+        }
+
+        void setBitmap(Bitmap b) {
+            if (b == null) return;
+            if (bmp != null && bmp != b) {
+                try { bmp.recycle(); } catch (Throwable ignored) {}
+            }
+            bmp = b;
+            upright = null;
+            updateAspect(b.getWidth() / (float) Math.max(1, b.getHeight()));
+            invalidate();
         }
 
         @Override protected void onDraw(Canvas c) {
@@ -3428,23 +3459,43 @@ public class Q07Plugin implements Plugin {
     }
 
     private void buildHudPage(LinearLayout page) {
-        LinearLayout preview = card("HUD 实时画面");
-        note(preview, "显示当前发往 HUD 的帧（原车 native 推流已劫持到本地，这里看到的是本机合成后实际送出的 HUD 画面）。");
+        LinearLayout hijack = card("原车 HUD 流劫持");
+        note(hijack, "打开开关后，本地 VPN 把原车导航发往 HUD 图像区的数据流劫持到本机并原样转发给真实 HUD；下方显示抓到的原始帧（实测只有 cmd=3 RGB565 250×220 的 SR/车道画面，约 20fps，HUD 其他文字/图标不走这条流）。关闭后恢复原车直连。");
+        swHudSniff = new Switch(ctx);
+        styleSwitch(swHudSniff, "劫持原车 HUD 流（查看原车画面）");
+        swHudSniff.setChecked(HudProxyVpnService.isSniffRunning());
+        swHudSniff.setOnCheckedChangeListener((b, checked) -> {
+            if (syncingSniffSwitch) return;
+            if (checked) {
+                try { HudTestPush.stop(); } catch (Throwable ignored) {}
+                HudProxyVpnService.startSniff(ctx);
+                if (tvHudSniff != null) tvHudSniff.setText("状态：正在启动原车流劫持...");
+            } else {
+                HudProxyVpnService.stop();
+                if (tvHudSniff != null) tvHudSniff.setText("状态：已关闭");
+            }
+        });
+        hijack.addView(swHudSniff);
         FrameLayout pbox = new FrameLayout(ctx);
         pbox.setBackgroundColor(Color.BLACK);
         HudPreviewView pv = new HudPreviewView(ctx);
         hudPreview = pv;
         pbox.addView(pv, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
-        TextView hint = tv("暂无 HUD 画面\n开始 HUD 推流或打转向灯后显示实时帧", 13, 0xFF9AA0A6, false);
+        TextView hint = tv("暂无原车流画面\n打开上方开关后显示原始帧", 13, 0xFF9AA0A6, false);
         hint.setGravity(Gravity.CENTER);
         hint.setPadding(0, dp(24), 0, dp(24));
         hudPreviewHint = hint;
         pbox.addView(hint, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
-        preview.addView(pbox, new LinearLayout.LayoutParams(
+        hijack.addView(pbox, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        page.addView(preview);
+        tvHudSniff = tv(HudProxyVpnService.isSniffRunning() ? "状态：劫持中" : "状态：未开启", 13, cSub, false);
+        tvHudSniff.setTypeface(Typeface.MONOSPACE);
+        tvHudSniff.setPadding(0, dp(6), 0, 0);
+        hijack.addView(tvHudSniff);
+        page.addView(hijack);
+
 
         LinearLayout test = card("HUD 测试推流");
         note(test, "按 VPN 抓包实测的系统导航同款协议向 ws://172.16.119.2:10002 推送 cmd=3 原始 RGB565 帧：\n"
@@ -3551,15 +3602,46 @@ public class Q07Plugin implements Plugin {
             }
         }));
 
-        HudTestPush.setFrameListener((frame, w, h) -> {
-            final byte[] data = frame;
-            ui.post(() -> {
-                if (curTab != 5) return;
-                if (hudPreview != null) {
-                    hudPreview.setFrame(data, w, h);
-                    if (hudPreviewHint != null) hudPreviewHint.setVisibility(View.GONE);
-                }
-            });
+        HudProxyVpnService.setSniffListener(new HudProxyVpnService.SniffListener() {
+            @Override public void onMessage(int cmd, int totalLen, byte[] payload, int w, int h) {
+                final byte[] data = payload;
+                ui.post(() -> {
+                    if (cmd == 3 && w > 0 && h > 0 && data != null) {
+                        if (tvHudSniff != null) {
+                            tvHudSniff.setText(String.format(Locale.US,
+                                    "状态：劫持中  cmd=3  %dx%d  %d B", w, h, totalLen));
+                        }
+                        if (curTab == 5 && hudPreview != null) {
+                            hudPreview.setFrame(data, w, h);
+                            if (hudPreviewHint != null) hudPreviewHint.setVisibility(View.GONE);
+                        }
+                    } else if (cmd == 2 && data != null && totalLen > 6) {
+                        if (tvHudSniff != null) {
+                            tvHudSniff.setText(String.format(Locale.US,
+                                    "状态：劫持中  cmd=2 JPEG  %d B", totalLen));
+                        }
+                        if (curTab == 5 && hudPreview != null) {
+                            try {
+                                Bitmap bm = BitmapFactory.decodeByteArray(data, 6, totalLen - 6);
+                                if (bm != null) {
+                                    hudPreview.setBitmap(bm);
+                                    if (hudPreviewHint != null) hudPreviewHint.setVisibility(View.GONE);
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                });
+            }
+
+            @Override public void onState(boolean active, String msg) {
+                ui.post(() -> {
+                    syncingSniffSwitch = true;
+                    if (swHudSniff != null) swHudSniff.setChecked(active);
+                    syncingSniffSwitch = false;
+                    if (tvHudSniff != null && msg != null) tvHudSniff.setText("状态：" + msg);
+                });
+            }
         });
 
         LinearLayout pre = card("快速预设");
