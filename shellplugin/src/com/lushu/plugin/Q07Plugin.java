@@ -3224,6 +3224,9 @@ public class Q07Plugin implements Plugin {
             HudTestPush.stopToPassthrough();
         } else {
             HudTestPush.stop();
+            if (camera != null) {
+                try { camera.captureRelease(old); } catch (Throwable ignored) {}
+            }
         }
         if (wasSuppressed) suppressNaviHud(false);
         if (updateStatus) {
@@ -3231,6 +3234,33 @@ public class Q07Plugin implements Plugin {
                     ? "HUD 画面显示已停止（系统 SR 推流已恢复）"
                     : "HUD 画面显示已停止");
         }
+    }
+
+    private boolean startHudAutoCompositeNow(int side, int fps, float bright) {
+        try { HudProxyVpnService.start(ctx); } catch (Throwable ignored) {}
+        int lv = sp.getInt("lane_view", LaneSrCapture.VIEW_HUD);
+        LaneSrCapture lane = LaneSrCapture.ensure(ctx, lv, 250, 220, laneListener);
+        if (lane == null) {
+            try { HudProxyVpnService.stop(); } catch (Throwable ignored) {}
+            return false;
+        }
+        int w = 753, h = 254;
+        Log.i(TAG, "HUD auto turn composite side=" + side + " laneView=" + lane.getViewId()
+                + " " + w + "x" + h + "@" + fps + " bright=" + bright);
+        final int wantedSide = side;
+        HudTestPush.setMaskOnly(false);
+        hudAutoViaBridge = true;
+        int src = side == CameraOverlay.SIDE_LEFT ? HudTestPush.SRC_CAM_LEFT : HudTestPush.SRC_CAM_RIGHT;
+        HudTestPush.start(camera, src, w, h, fps, hudMirrorH(side), bright, () -> {
+            if (hudAutoSide == wantedSide) {
+                Log.i(TAG, "HUD first composite frame sent side=" + wantedSide);
+            }
+        }, lane);
+        if (!hudDebugAuto) {
+                    hudStatusAsync("摄像头页 HUD画面显示：原车SR + "
+                            + (side == CameraOverlay.SIDE_LEFT ? "左侧" : "右侧") + "摄像头");
+        }
+        return true;
     }
 
     private void startHudAutoSide(int side) {
@@ -3250,33 +3280,38 @@ public class Q07Plugin implements Plugin {
         // 调试模式（HUD_TEST source=3）和车道捕获失败回退时保留旧的全屏摄像头逻辑。
         boolean composite = !hudDebugAuto && hudSrCoexist() && !hudAutoPlainFallback;
         if (composite) {
-            try { HudProxyVpnService.start(ctx); } catch (Throwable ignored) {}
-            int lv = sp.getInt("lane_view", LaneSrCapture.VIEW_HUD);
-            LaneSrCapture lane = LaneSrCapture.ensure(ctx, lv, 250, 220, laneListener);
-            if (lane != null) {
-                // HUD 整块画面区 753×254：原车 SR 透明层在左 250×220，摄像头 452×254 放右侧
-                w = 753; h = 254;
-                Log.i(TAG, "HUD auto turn composite side=" + side + " laneView=" + lane.getViewId()
-                        + " " + w + "x" + h + "@" + fps + " bright=" + bright);
-                final int wantedSide = side;
-                HudTestPush.setMaskOnly(false);
-                hudAutoViaBridge = true;
-                HudTestPush.start(camera, src, w, h, fps, hudMirrorH(side), bright, () -> {
-                    if (hudAutoSide == wantedSide) {
-                        Log.i(TAG, "HUD first composite frame sent side=" + wantedSide);
-                    }
-                }, lane);
-                if (!hudDebugAuto) {
-                    hudStatusAsync("摄像头页 HUD画面显示：原车SR + "
-                            + (side == CameraOverlay.SIDE_LEFT ? "左侧" : "右侧") + "摄像头");
+            final int preSide = side;
+            if (camera != null && !camera.hasRenderedFrame(preSide)) {
+                camera.warmCapture(preSide);
+                if (!camera.hasRenderedFrame(preSide)) {
+                    Log.i(TAG, "HUD auto turn prewarm camera side=" + preSide);
+                    new Thread(() -> {
+                        long end = System.currentTimeMillis() + 6000;
+                        while (hudAutoSide == preSide && !hudAutoPaused
+                                && System.currentTimeMillis() < end) {
+                            if (camera.hasRenderedFrame(preSide)) break;
+                            try { Thread.sleep(20); } catch (InterruptedException ie) { return; }
+                        }
+                        if (hudAutoSide != preSide || hudAutoPaused) return;
+                        final boolean ready = camera.hasRenderedFrame(preSide);
+                        ui.post(() -> {
+                            if (hudAutoSide != preSide || hudAutoPaused) return;
+                            Log.i(TAG, "HUD auto turn prewarm done side=" + preSide + " ready=" + ready);
+                            if (startHudAutoCompositeNow(preSide, fps, bright)) return;
+                            Log.w(TAG, "LaneSrCapture.ensure failed -> fallback camera-only");
+                            hudAutoPlainFallback = true;
+                            startHudAutoSide(preSide);
+                        });
+                    }, "q07-hud-prewarm").start();
+                    return;
                 }
-                return;
             }
+            if (startHudAutoCompositeNow(side, fps, bright)) return;
             Log.w(TAG, "LaneSrCapture.ensure failed -> fallback camera-only");
-            try { HudProxyVpnService.stop(); } catch (Throwable ignored) {}
             hudAutoViaBridge = false;
             hudAutoPlainFallback = true;
         }
+
         Log.i(TAG, "HUD auto turn show side=" + side + " " + w + "x" + h
                 + "@" + fps + " bright=" + bright + " debugAuto=" + hudDebugAuto);
         final int wantedSide = side;

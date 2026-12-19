@@ -651,3 +651,7 @@ new Thread(() -> Native.attachSurface(1, 250, 220, null, null)).start();
   - native（固定 key `x3JJHMbDL1EzLkh9GBhXDw==`）：直通模式下把客户端握手和后续 WebSocket 帧原样转发到真实 HUD；合成模式下本地 101 后丢弃。
   - Java WS#1（随机 key）：本地 101 并保持连接（回 PONG），吞掉 cmd=0 与 PING，永远不转发到真实 HUD；因此不会再因 3 秒重连清屏闪烁。
 - 下次转向灯直接 `MODE_PASSTHROUGH -> MODE_COMPOSITE` 原地切换（不重建 VPN、不断开 Java WS#1），结束后再回 passthrough；`accept_local=1`、tun0 与桥接服务在插件存活期间保持运行（插件销毁/服务停止时恢复 accept_local=0）。
+### 11.7 转向灯未预连一侧先预热摄像头再切 HUD
+
+- 问题：左转默认未预连 RTSP，旧流程先启 VPN 桥接（截断原车 HUD SR）再等 `HudTestPush` 摄像头首帧；左侧 RTSP 建连+解码约 0.6~1.3s，期间 HUD 原车 SR 已消失，直到合成首帧出来才一起出现。
+- 修复：`CameraOverlay.warmCapture(side)` 先在隐藏窗口里启动该侧 RTSP（不显示、不动另一侧预连）；`Q07Plugin.startHudAutoSide` 在复合路径先调用 `warmCapture` 并后台轮询 `hasRenderedFrame(side)`（20ms 间隔，最长 6s，期间保持原车 SR 直连），首帧渲染完成后再启动 `HudProxyVpnService`、`LaneSrCapture` 与 `HudTestPush` 合成。实车冷左转验证：`prewarm camera side=1` 0.63s 后 `prewarm done ready=true` 才 `bridge up`，约 0.25s 内发出首帧合成。

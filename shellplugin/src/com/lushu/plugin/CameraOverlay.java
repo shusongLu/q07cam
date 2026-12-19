@@ -576,6 +576,19 @@ public class CameraOverlay {
      * HUD 推画面时复用这一侧的隐藏 TextureView：
      * 确保窗口/解码器存在，并把隐藏窗口临时放大到 w×h（提高 getBitmap 抓到的有效分辨率）。
      */
+    /** Prewarm a side for HUD composite without showing it: start player and wait for rendered frame. */
+    public void warmCapture(final int sideIdx) {
+        h.post(() -> {
+            try {
+                Side s = side(sideIdx);
+                ensureSideStart(s);
+                if (!s.visible) applyHidden(s);
+            } catch (Throwable t) {
+                Log.e(TAG, "warmCapture", t);
+            }
+        });
+    }
+
     public void captureBoost(final int sideIdx, final int w, final int hh) {
         h.post(() -> {
             try {
