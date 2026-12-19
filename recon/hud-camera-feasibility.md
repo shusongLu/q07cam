@@ -644,3 +644,10 @@ new Thread(() -> Native.attachSurface(1, 250, 220, null, null)).start();
 - 10001（`172.16.117.2:10001`）由 `camultiservice` 的 TCP 链路承载，帧格式：`A5 FF 5A FF` + uint32 BE 类型 + uint32 BE 负载长度 + 4B 序号 + JSON 负载 + `5A FF A5 FF`；心跳/ACK 为 24B 无负载帧。
 - 其中 type=5（`sendAckDataToMeter-5`）是车道/导航引导 JSON：`{"arrive_time":...,"backLaneType":...,"back_lane":[1,4],"distance_intersection":208,"formway":1,"front_lane":[255,0],"lane_show_hide":1,"navigation_enable":1,"navigation_icon":3,"nextRouteName":"迎春街","remain_mileage":9040,"remain_time":1149,...}`，约每 2 分钟或在导航状态变化时下发；`navigation_icon=3` 对应右转。type=34 是歌词数据。
 - `MODE_SNIFF` 下除 10002 外同时用 VPN 占用 `172.16.117.2` 并监听 `0.0.0.0:10001`，原样双向转发到真实 `172.16.117.2:10001`（源 `172.16.117.1` + `SO_BINDTODEVICE=eth0`），并用 `CtrlSniffParser` 解析 c2s 帧；`Q07Plugin` 的 HUD 页显示抓到的导航提示数据。关闭开关后 10001 连接恢复原车直连。
+### 11.6 转向灯结束闪烁根因与空闲透传
+
+- 结束转向灯后约 2~3 秒 HUD 原车 SR 会再闪一下：VpnService 建立/停止时 netd 会销毁 uid 1000 到 172.16.119.2 的 socket；native WS#2 重连很快，但 Java `MapBusiness/HUDUtil` WS#1 固定 3 秒后重连；在普通模式下 `createPresentMap` 因 `current state not support display` 会经 WS#1 发 `cmd=0` 空包，QNX HUD 收到后会重置/切换图像通道，导致原车 SR 闪烁一次。
+- 修复：`HudProxyVpnService` 增加 `MODE_PASSTHROUGH`。转向灯结束不关闭 VPN/桥接，而是切到空闲透传：`HudTestPush.stopToPassthrough()` 停合成和 LaneSrCapture 后把 bridge 切到 passthrough，关闭 native 连接使其重连；sink 按握手 `Sec-WebSocket-Key` 区分两条连接：
+  - native（固定 key `x3JJHMbDL1EzLkh9GBhXDw==`）：直通模式下把客户端握手和后续 WebSocket 帧原样转发到真实 HUD；合成模式下本地 101 后丢弃。
+  - Java WS#1（随机 key）：本地 101 并保持连接（回 PONG），吞掉 cmd=0 与 PING，永远不转发到真实 HUD；因此不会再因 3 秒重连清屏闪烁。
+- 下次转向灯直接 `MODE_PASSTHROUGH -> MODE_COMPOSITE` 原地切换（不重建 VPN、不断开 Java WS#1），结束后再回 passthrough；`accept_local=1`、tun0 与桥接服务在插件存活期间保持运行（插件销毁/服务停止时恢复 accept_local=0）。

@@ -57,6 +57,8 @@ public final class HudProxyVpnService extends VpnService {
     private static final int NID = 2;
     public static final int MODE_COMPOSITE = 0;
     public static final int MODE_SNIFF = 1;
+    public static final int MODE_PASSTHROUGH = 2;
+    private static final String NATIVE_WS_KEY = "x3JJHMbDL1EzLkh9GBhXDw==";
 
     public interface SniffListener {
         void onMessage(int cmd, int totalLen, byte[] payload, int w, int h);
@@ -73,6 +75,8 @@ public final class HudProxyVpnService extends VpnService {
     private volatile int mode = MODE_COMPOSITE;
     private final AtomicBoolean starting = new AtomicBoolean(false);
     private final List<Socket> sockets = new CopyOnWriteArrayList<>();
+    private final List<Socket> nativeSockets = new CopyOnWriteArrayList<>();
+    private final List<Socket> javaSockets = new CopyOnWriteArrayList<>();
     private volatile boolean running;
     private volatile ParcelFileDescriptor tun;
     private volatile ServerSocket sinkServer;
@@ -91,6 +95,17 @@ public final class HudProxyVpnService extends VpnService {
         return s != null && s.running && s.mode == MODE_SNIFF;
     }
 
+    public static boolean isPassthrough() {
+        HudProxyVpnService s = instance;
+        return s != null && s.running && s.mode == MODE_PASSTHROUGH;
+    }
+
+    /** Turn-signal stream ended: keep VPN + Java WS#1 alive, forward native SR raw to real HUD. */
+    public static void enterPassthrough() {
+        HudProxyVpnService s = instance;
+        if (s != null) s.switchModeInPlace(MODE_PASSTHROUGH);
+    }
+
     public static void start(Context ctx) {
         start(ctx, MODE_COMPOSITE);
     }
@@ -104,6 +119,13 @@ public final class HudProxyVpnService extends VpnService {
         try {
             HudProxyVpnService cur = instance;
             if (cur != null && cur.running && cur.mode == wantMode) return;
+            if (cur != null && cur.running
+                    && ((cur.mode == MODE_PASSTHROUGH && wantMode == MODE_COMPOSITE)
+                    || (cur.mode == MODE_COMPOSITE && wantMode == MODE_PASSTHROUGH))) {
+                cur.switchModeInPlace(wantMode);
+                Log.i(TAG, "switch mode in-place -> " + modeName(wantMode));
+                return;
+            }
             if (cur != null && (cur.running || cur.starting.get())) {
                 cur.stopBridge("switch-mode");
             }
@@ -260,7 +282,7 @@ public final class HudProxyVpnService extends VpnService {
             Thread st = new Thread(() -> acceptSink(ss), "q07-hud-sink");
             st.setDaemon(true);
             st.start();
-            if (mode == MODE_COMPOSITE) {
+            if (mode != MODE_SNIFF) {
                 ServerSocket ps = new ServerSocket();
                 ps.setReuseAddress(true);
                 ps.bind(new InetSocketAddress("127.0.0.1", PROXY_PORT), 20);
@@ -291,9 +313,9 @@ public final class HudProxyVpnService extends VpnService {
             ParcelFileDescriptor fd = b.establish();
             if (fd == null) throw new IllegalStateException("establish null");
             tun = fd;
-            Log.i(TAG, "bridge up mode=" + (mode == MODE_SNIFF ? "sniff" : "composite")
+            Log.i(TAG, "bridge up mode=" + modeName(mode)
                     + " sink=" + HUD_IP + ":" + HUD_PORT
-                    + (mode == MODE_COMPOSITE ? " proxy=127.0.0.1:" + PROXY_PORT : ""));
+                    + (mode != MODE_SNIFF ? " proxy=127.0.0.1:" + PROXY_PORT : ""));
             if (mode == MODE_SNIFF) notifySniffState(true, "劫持中：等待原车帧...");
         } catch (Throwable t) {
             Log.e(TAG, "startBridge failed: " + t, t);
@@ -312,6 +334,8 @@ public final class HudProxyVpnService extends VpnService {
         closeQuietly(ctrlServer); ctrlServer = null;
         for (Socket s : sockets) closeQuietly(s);
         sockets.clear();
+        nativeSockets.clear();
+        javaSockets.clear();
         ParcelFileDescriptor fd = tun; tun = null;
         if (fd != null) { try { fd.close(); } catch (Throwable ignored) {} }
         setAcceptLocal(false);
@@ -360,6 +384,29 @@ public final class HudProxyVpnService extends VpnService {
         }
     }
 
+    private static String modeName(int m) {
+        return m == MODE_SNIFF ? "sniff" : (m == MODE_PASSTHROUGH ? "passthrough" : "composite");
+    }
+
+    private synchronized void switchModeInPlace(int newMode) {
+        if (!running) return;
+        if (mode == newMode) return;
+        mode = newMode;
+        closeNonJavaSockets();
+        Log.i(TAG, "mode -> " + modeName(newMode));
+    }
+
+    private void closeNonJavaSockets() {
+        List<Socket> copy = new CopyOnWriteArrayList<>(sockets);
+        for (Socket s : copy) {
+            if (!javaSockets.contains(s)) {
+                closeQuietly(s);
+                sockets.remove(s);
+            }
+        }
+        nativeSockets.clear();
+    }
+
     // ---------------------------------------------------------------- native sink
 
     private void acceptSink(ServerSocket ss) {
@@ -370,7 +417,7 @@ public final class HudProxyVpnService extends VpnService {
                 final int m = mode;
                 Thread t = new Thread(() -> {
                     if (m == MODE_SNIFF) handleSniffSink(c);
-                    else handleSink(c);
+                    else handleBridgeSink(c);
                 }, "q07-hud-sink-io");
                 t.setDaemon(true);
                 t.start();
@@ -382,50 +429,165 @@ public final class HudProxyVpnService extends VpnService {
         }
     }
 
-    private void handleSink(Socket c) {
+    private static String wsKeyFromRequest(byte[] reqBytes, int len) {
+        String req = new String(reqBytes, 0, len, java.nio.charset.StandardCharsets.ISO_8859_1);
+        for (String line : req.split("\r\n")) {
+            if (line.toLowerCase().startsWith("sec-websocket-key:")) {
+                return line.substring(line.indexOf(':') + 1).trim();
+            }
+        }
+        return null;
+    }
+
+    private static String wsAccept(String key) throws Exception {
+        MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
+        sha1.update((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes("UTF-8"));
+        return Base64.encodeToString(sha1.digest(), Base64.NO_WRAP);
+    }
+
+    private static void wsReadFully(InputStream in, byte[] buf, int off, int len) throws Exception {
+        while (len > 0) {
+            int n = in.read(buf, off, len);
+            if (n < 0) throw new java.io.EOFException();
+            off += n; len -= n;
+        }
+    }
+
+    /** Accepts both native WS#2 and Java HUDUtil WS#1. Java control WS is kept open (pong) and never leaks cmd=0 to HUD. */
+    private void handleBridgeSink(Socket c) {
+        InputStream in = null;
+        OutputStream out = null;
+        boolean isJava = false;
         try {
             c.setTcpNoDelay(true);
             try { c.setReceiveBufferSize(1024 * 1024); } catch (Throwable ignored) {}
-            InputStream in = c.getInputStream();
-            OutputStream out = c.getOutputStream();
-            ByteArrayOutputStream hs = new ByteArrayOutputStream();
-            int match = 0;
-            int b;
-            while ((b = in.read()) >= 0 && hs.size() < 8192) {
-                hs.write(b);
+            in = c.getInputStream();
+            out = c.getOutputStream();
+            byte[] hsBytes = new byte[8192];
+            int hsLen = 0, match = 0, b;
+            while (hsLen < hsBytes.length && (b = in.read()) >= 0) {
+                hsBytes[hsLen++] = (byte) b;
                 if ((match == 0 && b == '\r') || (match == 1 && b == '\n')
                         || (match == 2 && b == '\r') || (match == 3 && b == '\n')) match++;
                 else match = (b == '\r') ? 1 : 0;
                 if (match == 4) break;
             }
-            String req = hs.toString("ISO-8859-1");
-            String key = null;
-            for (String line : req.split("\r\n")) {
-                if (line.toLowerCase().startsWith("sec-websocket-key:")) {
-                    key = line.substring(line.indexOf(':') + 1).trim();
-                    break;
+            String key = wsKeyFromRequest(hsBytes, hsLen);
+            boolean nativeClient = NATIVE_WS_KEY.equals(key);
+            if (!nativeClient) {
+                // Java MapBusiness/HUDUtil WS (or unknown): terminate WS locally, keep alive, swallow cmd=0/pings.
+                isJava = true;
+                javaSockets.add(c);
+                if (key != null) {
+                    String resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                            + "Connection: Upgrade\r\nSec-WebSocket-Accept: " + wsAccept(key) + "\r\n\r\n";
+                    out.write(resp.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+                    out.flush();
+                    Log.i(TAG, "java sink ws ok " + c.getRemoteSocketAddress());
                 }
+                wsPongLoop(in, out, c);
+                return;
             }
-            if (key != null) {
-                MessageDigest sha1 = MessageDigest.getInstance("SHA-1");
-                sha1.update((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes("UTF-8"));
-                String accept = Base64.encodeToString(sha1.digest(), Base64.NO_WRAP);
-                String resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
-                        + "Connection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n";
-                out.write(resp.getBytes("ISO-8859-1"));
-                out.flush();
-                Log.i(TAG, "native sink ws ok " + c.getRemoteSocketAddress());
+            nativeSockets.add(c);
+            if (mode == MODE_PASSTHROUGH) {
+                Socket up = openUpstream();
+                if (up == null) {
+                    closeQuietly(c);
+                    return;
+                }
+                sockets.add(up);
+                nativeSockets.add(up);
+                up.getOutputStream().write(hsBytes, 0, hsLen);
+                up.getOutputStream().flush();
+                final Socket fc = c, fu = up;
+                Thread back = new Thread(() -> pump(fu, fc), "q07-pass-back");
+                back.setDaemon(true);
+                back.start();
+                Log.i(TAG, "passthrough native ws " + c.getRemoteSocketAddress()
+                        + " -> " + up.getLocalSocketAddress());
+                byte[] buf = new byte[65536];
+                OutputStream uout = up.getOutputStream();
+                int n;
+                long total = 0;
+                while (running && mode == MODE_PASSTHROUGH && (n = in.read(buf)) >= 0) {
+                    if (n == 0) continue;
+                    uout.write(buf, 0, n);
+                    total += n;
+                }
+                Log.i(TAG, "passthrough native closed bytes=" + total);
+            } else {
+                if (key != null) {
+                    String resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                            + "Connection: Upgrade\r\nSec-WebSocket-Accept: " + wsAccept(key) + "\r\n\r\n";
+                    out.write(resp.getBytes(java.nio.charset.StandardCharsets.ISO_8859_1));
+                    out.flush();
+                    Log.i(TAG, "native sink ws ok " + c.getRemoteSocketAddress());
+                }
+                wsPongLoop(in, out, c);
             }
-            byte[] buf = new byte[65536];
-            long total = 0;
-            int n;
-            while (running && (n = in.read(buf)) >= 0) total += n;
-            Log.i(TAG, "native sink closed bytes=" + total);
         } catch (Throwable t) {
-            if (running) Log.w(TAG, "sink io: " + t);
+            if (running) Log.w(TAG, "bridge sink: " + t);
         } finally {
+            if (isJava) javaSockets.remove(c);
+            nativeSockets.remove(c);
             sockets.remove(c);
             closeQuietly(c);
+        }
+    }
+
+    /** Minimal WS server loop: respond to PING with PONG, ignore all data (binary cmd=0/3, text, close). */
+    private void wsPongLoop(InputStream in, OutputStream out, Socket c) {
+        byte[] skip = new byte[8192];
+        try {
+            while (running && !c.isClosed()) {
+                int b0 = in.read();
+                if (b0 < 0) break;
+                int b1 = in.read();
+                if (b1 < 0) break;
+                int opcode = b0 & 0x0F;
+                boolean masked = (b1 & 0x80) != 0;
+                long len = b1 & 0x7F;
+                if (len == 126) {
+                    int h = in.read(), l = in.read();
+                    if (h < 0 || l < 0) break;
+                    len = ((h & 0xFF) << 8) | (l & 0xFF);
+                } else if (len == 127) {
+                    len = 0;
+                    for (int k = 0; k < 8; k++) {
+                        int v = in.read();
+                        if (v < 0) return;
+                        len = (len << 8) | (v & 0xFF);
+                    }
+                }
+                byte[] mask = null;
+                if (masked) {
+                    mask = new byte[4];
+                    wsReadFully(in, mask, 0, 4);
+                }
+                if (opcode == 9 && len <= 125) {
+                    byte[] p = new byte[(int) len];
+                    wsReadFully(in, p, 0, (int) len);
+                    if (masked) for (int i = 0; i < p.length; i++) p[i] ^= mask[i & 3];
+                    byte[] pong = new byte[2 + p.length];
+                    pong[0] = (byte) 0x8A;
+                    pong[1] = (byte) p.length;
+                    System.arraycopy(p, 0, pong, 2, p.length);
+                    synchronized (out) {
+                        out.write(pong);
+                        out.flush();
+                    }
+                } else if (opcode == 8) {
+                    break;
+                } else {
+                    long rem = len;
+                    while (rem > 0) {
+                        int n = in.read(skip, 0, (int) Math.min(skip.length, rem));
+                        if (n < 0) return;
+                        rem -= n;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
         }
     }
 

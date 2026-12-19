@@ -141,18 +141,30 @@ final class HudTestPush {
     }
 
     static synchronized void stop() {
+        stopInternal(false);
+    }
+
+    /** Turn-signal stop: stop composite/camera but keep VPN relay alive in passthrough so nav WS#1 never reconnects (no cmd=0 flash). */
+    static synchronized void stopToPassthrough() {
+        stopInternal(true);
+    }
+
+    private static synchronized void stopInternal(boolean keepBridgePassthrough) {
         HudTestPush p = current;
         current = null;
         if (p != null) {
             p.shutdown(true);
-            String st = String.format(java.util.Locale.US, "已停止  [%s] %dx%d @%dfps",
+            String st = String.format(java.util.Locale.US, "\u5df2\u505c\u6b62  [%s] %dx%d @%dfps",
                     p.srcName(), p.width, p.height, p.targetFps);
             lastStoppedStatus = st;
             emit(listener, st);
         }
-        // 先停止推流并释放我们挂到原车导航的 SR Surface，再由调用方恢复系统 HUD 推流
         LaneSrCapture.stop();
-        try { HudProxyVpnService.stop(); } catch (Throwable ignored) {}
+        if (keepBridgePassthrough) {
+            try { HudProxyVpnService.enterPassthrough(); } catch (Throwable ignored) {}
+        } else {
+            try { HudProxyVpnService.stop(); } catch (Throwable ignored) {}
+        }
     }
 
     static synchronized boolean isRunning() {

@@ -399,6 +399,7 @@ public class Q07Plugin implements Plugin {
     private boolean hudDebugManual;
     private boolean hudAutoPaused;
     private volatile int hudAutoSide;
+    private volatile boolean hudAutoViaBridge;
     private volatile boolean hudAutoSuppressed;
     private volatile boolean hudAutoPlainFallback;
     private long hudAutoOffAt;
@@ -602,6 +603,7 @@ public class Q07Plugin implements Plugin {
                         hudAutoSuppressed = false;
                         hudAutoPlainFallback = false;
                         hudAutoOffAt = 0;
+                        hudAutoViaBridge = false;
                         HudTestPush.stop();
                         suppressNaviHud(false);
                         hudStatusAsync("已停止（系统 SR 推流已恢复）");
@@ -3216,7 +3218,13 @@ public class Q07Plugin implements Plugin {
         hudAutoPlainFallback = false;
         hudAutoOffAt = 0;
         Log.i(TAG, "HUD auto turn hide side=" + old + " suppressed=" + wasSuppressed);
-        HudTestPush.stop();
+        boolean viaBridge = hudAutoViaBridge;
+        hudAutoViaBridge = false;
+        if (viaBridge && !wasSuppressed) {
+            HudTestPush.stopToPassthrough();
+        } else {
+            HudTestPush.stop();
+        }
         if (wasSuppressed) suppressNaviHud(false);
         if (updateStatus) {
             hudStatusAsync(wasSuppressed
@@ -3252,6 +3260,7 @@ public class Q07Plugin implements Plugin {
                         + " " + w + "x" + h + "@" + fps + " bright=" + bright);
                 final int wantedSide = side;
                 HudTestPush.setMaskOnly(false);
+                hudAutoViaBridge = true;
                 HudTestPush.start(camera, src, w, h, fps, hudMirrorH(side), bright, () -> {
                     if (hudAutoSide == wantedSide) {
                         Log.i(TAG, "HUD first composite frame sent side=" + wantedSide);
@@ -3264,6 +3273,8 @@ public class Q07Plugin implements Plugin {
                 return;
             }
             Log.w(TAG, "LaneSrCapture.ensure failed -> fallback camera-only");
+            try { HudProxyVpnService.stop(); } catch (Throwable ignored) {}
+            hudAutoViaBridge = false;
             hudAutoPlainFallback = true;
         }
         Log.i(TAG, "HUD auto turn show side=" + side + " " + w + "x" + h
@@ -3363,6 +3374,7 @@ public class Q07Plugin implements Plugin {
         hudAutoSuppressed = false;
         hudAutoPlainFallback = false;
         hudAutoOffAt = 0;
+        hudAutoViaBridge = false;
         boolean mirrorH = true;
         if (src == 1) {
             mirrorH = hudMirrorH(CameraOverlay.SIDE_LEFT);
