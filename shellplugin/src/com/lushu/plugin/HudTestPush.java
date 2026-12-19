@@ -60,7 +60,12 @@ final class HudTestPush {
     static final int SRC_CAM_RIGHT = 2;
 
     interface Listener { void onStatus(String text); }
+    interface FrameListener { void onFrame(byte[] frame, int w, int h); }
     private static volatile Listener listener;
+    private static volatile FrameListener frameListener;
+    private static volatile byte[] lastPreviewFrame;
+    private static volatile int lastPreviewW, lastPreviewH;
+    private long lastPreviewAtNs;
     private static HudTestPush current;
     private static String lastStoppedStatus = "未开始";
 
@@ -70,6 +75,35 @@ final class HudTestPush {
         synchronized (HudTestPush.class) { p = current; }
         if (l != null) {
             try { l.onStatus(p != null ? p.lastStatus : lastStoppedStatus); } catch (Throwable ignored) {}
+        }
+    }
+
+    static void setFrameListener(FrameListener l) {
+        frameListener = l;
+        if (l != null) replayPreview();
+    }
+
+    static void replayPreview() {
+        FrameListener l = frameListener;
+        byte[] f = lastPreviewFrame;
+        int w = lastPreviewW, h = lastPreviewH;
+        if (l != null && f != null && w > 0 && h > 0) {
+            try { l.onFrame(f, w, h); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void publishPreview(byte[] frame, int w, int h) {
+        long now = System.nanoTime();
+        if (now - lastPreviewAtNs < 120_000_000L) return;
+        lastPreviewAtNs = now;
+        try {
+            byte[] copy = Arrays.copyOf(frame, frame.length);
+            lastPreviewFrame = copy;
+            lastPreviewW = w;
+            lastPreviewH = h;
+            FrameListener l = frameListener;
+            if (l != null) l.onFrame(copy, w, h);
+        } catch (Throwable ignored) {
         }
     }
 
@@ -398,6 +432,7 @@ final class HudTestPush {
                     fEncNs = camFrameEncNs;
                 }
                 totalBytes += sendRgb565(out, tx, payload);
+                publishPreview(payload, w, h);
                 if (source != SRC_TEST) {
                     long sendDoneNs = System.nanoTime();
                     if (fCapNs > 0 && fEncNs >= fCapNs) {
@@ -861,6 +896,7 @@ final class HudTestPush {
                         lastLaneSeq = lseq;
                         long sendStart = System.nanoTime();
                         int wrote = sendRgb565(out, tx, frame);
+                        publishPreview(frame, outW, outH);
                         long sendEnd = System.nanoTime();
                         totalBytes += wrote;
                         sent++;

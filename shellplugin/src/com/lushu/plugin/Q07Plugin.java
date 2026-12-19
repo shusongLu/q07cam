@@ -14,7 +14,10 @@ import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -61,6 +64,7 @@ import com.lushu.q07shell.api.Plugin;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.ByteArrayOutputStream;
+import java.nio.ByteBuffer;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -383,6 +387,8 @@ public class Q07Plugin implements Plugin {
     private EditText hudW, hudH, hudFps, hudBright;
     private RadioGroup rgHudSrc;
     private TextView tvHudStatus;
+    private HudPreviewView hudPreview;
+    private TextView hudPreviewHint;
     private String hudStatusText = "未开始";
     private boolean hudDebugAuto;
     private boolean hudDebugManual;
@@ -915,6 +921,7 @@ public class Q07Plugin implements Plugin {
         hudAutoOffAt = 0;
         HudCameraPush.stop();
         HudTestPush.stop();
+        HudTestPush.setFrameListener(null);
         suppressNaviHud(false);
         if (camera != null) camera.release();
         if (panel != null) panel.release();
@@ -1193,6 +1200,9 @@ public class Q07Plugin implements Plugin {
             boolean on = i == idx;
             tabViews[i].setTextColor(on ? Color.WHITE : cSub);
             tabViews[i].setBackground(on ? round(cAccent, 0, 11) : round(Color.TRANSPARENT, 0, 11));
+        }
+        if (idx == 5) {
+            try { HudTestPush.replayPreview(); } catch (Throwable ignored) {}
         }
         syncApiPolling();
         syncBackCatcher();
@@ -3359,7 +3369,83 @@ public class Q07Plugin implements Plugin {
         HudTestPush.start(camera, src, w, h, fps, mirrorH, bright);
     }
 
+    private static final class HudPreviewView extends View {
+        private Bitmap bmp;
+        private byte[] upright;
+        private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+
+        HudPreviewView(Context c) {
+            super(c);
+            setBackgroundColor(Color.BLACK);
+        }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            int w = View.MeasureSpec.getSize(widthSpec);
+            if (View.MeasureSpec.getMode(widthSpec) == View.MeasureSpec.UNSPECIFIED || w <= 0) w = 753;
+            int h = Math.max(1, Math.round(w * 254f / 753f));
+            setMeasuredDimension(w, h);
+        }
+
+        void setFrame(byte[] data, int w, int h) {
+            if (data == null || w <= 0 || h <= 0) return;
+            int row = w * 2;
+            if (data.length < 6 + row * h) return;
+            try {
+                if (bmp == null || bmp.getWidth() != w || bmp.getHeight() != h) {
+                    if (bmp != null) bmp.recycle();
+                    bmp = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565);
+                }
+                if (upright == null || upright.length != row * h) upright = new byte[row * h];
+                for (int y = 0; y < h; y++) {
+                    System.arraycopy(data, 6 + (h - 1 - y) * row, upright, y * row, row);
+                }
+                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(upright));
+                invalidate();
+            } catch (Throwable ignored) {
+            }
+        }
+
+        @Override protected void onDraw(Canvas c) {
+            Bitmap b = bmp;
+            if (b == null) return;
+            float s = Math.min(getWidth() / (float) b.getWidth(), getHeight() / (float) b.getHeight());
+            float dx = (getWidth() - b.getWidth() * s) / 2f;
+            float dy = (getHeight() - b.getHeight() * s) / 2f;
+            c.save();
+            c.translate(dx, dy);
+            c.scale(s, s);
+            c.drawBitmap(b, 0, 0, paint);
+            c.restore();
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            if (bmp != null) {
+                try { bmp.recycle(); } catch (Throwable ignored) {}
+                bmp = null;
+            }
+        }
+    }
+
     private void buildHudPage(LinearLayout page) {
+        LinearLayout preview = card("HUD 实时画面");
+        note(preview, "显示当前发往 HUD 的帧（原车 native 推流已劫持到本地，这里看到的是本机合成后实际送出的 HUD 画面）。");
+        FrameLayout pbox = new FrameLayout(ctx);
+        pbox.setBackgroundColor(Color.BLACK);
+        HudPreviewView pv = new HudPreviewView(ctx);
+        hudPreview = pv;
+        pbox.addView(pv, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        TextView hint = tv("暂无 HUD 画面\n开始 HUD 推流或打转向灯后显示实时帧", 13, 0xFF9AA0A6, false);
+        hint.setGravity(Gravity.CENTER);
+        hint.setPadding(0, dp(24), 0, dp(24));
+        hudPreviewHint = hint;
+        pbox.addView(hint, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        preview.addView(pbox, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        page.addView(preview);
+
         LinearLayout test = card("HUD 测试推流");
         note(test, "按 VPN 抓包实测的系统导航同款协议向 ws://172.16.119.2:10002 推送 cmd=3 原始 RGB565 帧：\n"
                 + "0x7F 03 + uint16 小端宽 W + uint16 小端高 H + RGB565 小端像素（行序上下翻转匹配 HUD）。\n"
@@ -3464,6 +3550,17 @@ public class Q07Plugin implements Plugin {
                 suppressNaviHud(false);
             }
         }));
+
+        HudTestPush.setFrameListener((frame, w, h) -> {
+            final byte[] data = frame;
+            ui.post(() -> {
+                if (curTab != 5) return;
+                if (hudPreview != null) {
+                    hudPreview.setFrame(data, w, h);
+                    if (hudPreviewHint != null) hudPreviewHint.setVisibility(View.GONE);
+                }
+            });
+        });
 
         LinearLayout pre = card("快速预设");
         note(pre, "点一下直接按预设参数开始推流，并同步填入上面的输入框。");
