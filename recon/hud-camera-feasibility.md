@@ -638,3 +638,9 @@ new Thread(() -> Native.attachSurface(1, 250, 220, null, null)).start();
 - `Q07Plugin` HUD 页顶部新增「原车 HUD 流劫持」开关 + 预览框；打开开关自动停掉我方 composite 推流，关闭后 `accept_local=0`、tun0 关闭、native 重新直连真实 HUD。
 - 2026-12-19 实车验证：原车流只有 `cmd=3` RGB565 `250×220`（6+250×220×2=110006 B，约 20fps）的 SR/车道 3D 画面帧，另有 `cmd=0` 空包和 WS PING；预览框实时显示该原始帧，4s 左右转发约 55MB，日志 `sniff sink closed bytes=...`，关闭后 `accept_local=0`、无 tun0、native 直连恢复。
 - HUD 上其他文字/图标（车速、转向等）不走 10002 这条数据流，因此劫持该流只能拿到 250×220 的 SR 画面。
+### 11.5 HUD 右侧导航提示（10001 数据通道）
+
+- HUD 上右侧的转向箭头 + 距离（如右转 208m 迎春街）**不在 10002 图像流里**，是 HUD/QNX 根据 10001 通道收到的导航 JSON 自己绘制的，没有对应的像素帧可抓。
+- 10001（`172.16.117.2:10001`）由 `camultiservice` 的 TCP 链路承载，帧格式：`A5 FF 5A FF` + uint32 BE 类型 + uint32 BE 负载长度 + 4B 序号 + JSON 负载 + `5A FF A5 FF`；心跳/ACK 为 24B 无负载帧。
+- 其中 type=5（`sendAckDataToMeter-5`）是车道/导航引导 JSON：`{"arrive_time":...,"backLaneType":...,"back_lane":[1,4],"distance_intersection":208,"formway":1,"front_lane":[255,0],"lane_show_hide":1,"navigation_enable":1,"navigation_icon":3,"nextRouteName":"迎春街","remain_mileage":9040,"remain_time":1149,...}`，约每 2 分钟或在导航状态变化时下发；`navigation_icon=3` 对应右转。type=34 是歌词数据。
+- `MODE_SNIFF` 下除 10002 外同时用 VPN 占用 `172.16.117.2` 并监听 `0.0.0.0:10001`，原样双向转发到真实 `172.16.117.2:10001`（源 `172.16.117.1` + `SO_BINDTODEVICE=eth0`），并用 `CtrlSniffParser` 解析 c2s 帧；`Q07Plugin` 的 HUD 页显示抓到的导航提示数据。关闭开关后 10001 连接恢复原车直连。

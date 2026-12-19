@@ -392,6 +392,7 @@ public class Q07Plugin implements Plugin {
     private TextView hudPreviewHint;
     private Switch swHudSniff;
     private TextView tvHudSniff;
+    private TextView tvHudNav;
     private volatile boolean syncingSniffSwitch;
     private String hudStatusText = "未开始";
     private boolean hudDebugAuto;
@@ -3458,9 +3459,36 @@ public class Q07Plugin implements Plugin {
         }
     }
 
+    private void updateHudNavInfo(String json) {
+        if (tvHudNav == null || json == null) return;
+        StringBuilder sb = new StringBuilder();
+        try {
+            JSONObject o = new JSONObject(json);
+            boolean en = o.optInt("navigation_enable", 0) == 1;
+            int icon = o.optInt("navigation_icon", 0);
+            int dist = o.optInt("distance_intersection", 0);
+            String road = o.optString("nextRouteName", "");
+            int rm = o.optInt("remain_mileage", 0);
+            int rt = o.optInt("remain_time", 0);
+            sb.append("导航=").append(en ? "开启" : "关闭")
+                    .append("  转向图标=").append(icon).append(icon == 3 ? "（右转）" : "")
+                    .append("  距离=").append(dist).append(" m\n");
+            if (!road.isEmpty()) sb.append("路名=").append(road).append("\n");
+            sb.append(String.format(Locale.US, "剩余=%.1f km / %d 分\n", rm / 1000f, rt / 60));
+            sb.append("front_lane=").append(o.optString("front_lane"))
+                    .append("  back_lane=").append(o.optString("back_lane"))
+                    .append("  formway=").append(o.optInt("formway"))
+                    .append("  lane_show=").append(o.optInt("lane_show_hide")).append("\n");
+            sb.append("原始 JSON: ").append(json);
+        } catch (Throwable t) {
+            sb.append("导航数据: ").append(json);
+        }
+        tvHudNav.setText(sb.toString());
+    }
+
     private void buildHudPage(LinearLayout page) {
         LinearLayout hijack = card("原车 HUD 流劫持");
-        note(hijack, "打开开关后，本地 VPN 把原车导航发往 HUD 图像区的数据流劫持到本机并原样转发给真实 HUD；下方显示抓到的原始帧（实测只有 cmd=3 RGB565 250×220 的 SR/车道画面，约 20fps，HUD 其他文字/图标不走这条流）。关闭后恢复原车直连。");
+        note(hijack, "打开开关后，本地 VPN 把原车导航发往 HUD 图像区的数据流劫持到本机并原样转发给真实 HUD；下方显示抓到的原始帧（实测 10002 只有 cmd=3 RGB565 250×220 的 SR/车道画面，约 20fps）。HUD 右侧的转向箭头/距离不走 10002 图像流，是 HUD/QNX 用 10001 的导航 JSON 本地绘制的，本页也一并拦截 10001 并显示抓到的导航数据。关闭后恢复原车直连。");
         swHudSniff = new Switch(ctx);
         styleSwitch(swHudSniff, "劫持原车 HUD 流（查看原车画面）");
         swHudSniff.setChecked(HudProxyVpnService.isSniffRunning());
@@ -3494,6 +3522,13 @@ public class Q07Plugin implements Plugin {
         tvHudSniff.setTypeface(Typeface.MONOSPACE);
         tvHudSniff.setPadding(0, dp(6), 0, 0);
         hijack.addView(tvHudSniff);
+        TextView navTitle = tv("HUD 右侧导航提示（10001 数据）", 14, cText, true);
+        navTitle.setPadding(0, dp(10), 0, 0);
+        hijack.addView(navTitle);
+        tvHudNav = tv("等待原车导航提示数据...\n（右侧箭头/距离不是图像帧，是 HUD/QNX 根据 10001 导航 JSON 自己绘制的；打开开关后抓到更新时显示）", 13, cSub, false);
+        tvHudNav.setTypeface(Typeface.MONOSPACE);
+        tvHudNav.setLineSpacing(dp(2), 1f);
+        hijack.addView(tvHudNav);
         page.addView(hijack);
 
 
@@ -3632,6 +3667,10 @@ public class Q07Plugin implements Plugin {
                         }
                     }
                 });
+            }
+
+            @Override public void onNav(String json) {
+                ui.post(() -> updateHudNavInfo(json));
             }
 
             @Override public void onState(boolean active, String msg) {

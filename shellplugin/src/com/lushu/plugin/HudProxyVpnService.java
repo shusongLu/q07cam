@@ -13,6 +13,8 @@ import android.os.ParcelFileDescriptor;
 import android.util.Base64;
 import android.util.Log;
 
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.FileDescriptor;
 import java.io.FileInputStream;
@@ -25,6 +27,7 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -43,7 +46,10 @@ public final class HudProxyVpnService extends VpnService {
     public static final String HUD_IP = "172.16.119.2";
     public static final int HUD_PORT = 10002;
     public static final int PROXY_PORT = 10022;
+    public static final String CTRL_IP = "172.16.117.2";
+    public static final int CTRL_PORT = 10001;
     private static final String SRC_IP = "172.16.119.1";
+    private static final String CTRL_SRC_IP = "172.16.117.1";
     private static final String HELPER_PKG = "de.dsa.ford.otaflash";
     private static final String HELPER_CLS = "de.dsa.ford.otaflash.CmdReceiver";
     private static final String HELPER_ACTION = "com.lushu.q07nethelper.CMD";
@@ -54,6 +60,7 @@ public final class HudProxyVpnService extends VpnService {
 
     public interface SniffListener {
         void onMessage(int cmd, int totalLen, byte[] payload, int w, int h);
+        void onNav(String json);
         void onState(boolean active, String msg);
     }
 
@@ -61,6 +68,7 @@ public final class HudProxyVpnService extends VpnService {
     private static volatile SniffListener sniffListener;
     private static volatile byte[] lastSniffPayload;
     private static volatile int lastSniffCmd, lastSniffLen, lastSniffW, lastSniffH;
+    private static volatile String lastSniffNavJson;
     private long lastSniffPublishNs;
     private volatile int mode = MODE_COMPOSITE;
     private final AtomicBoolean starting = new AtomicBoolean(false);
@@ -69,6 +77,7 @@ public final class HudProxyVpnService extends VpnService {
     private volatile ParcelFileDescriptor tun;
     private volatile ServerSocket sinkServer;
     private volatile ServerSocket proxyServer;
+    private volatile ServerSocket ctrlServer;
     private volatile Thread bridgeThread;
     private volatile boolean stopRequested;
 
@@ -138,6 +147,10 @@ public final class HudProxyVpnService extends VpnService {
         int cmd = lastSniffCmd, len = lastSniffLen, w = lastSniffW, h = lastSniffH;
         if (l != null && p != null) {
             try { l.onMessage(cmd, len, p, w, h); } catch (Throwable ignored) {}
+        }
+        String nav = lastSniffNavJson;
+        if (l != null && nav != null) {
+            try { l.onNav(nav); } catch (Throwable ignored) {}
         }
     }
 
@@ -255,6 +268,14 @@ public final class HudProxyVpnService extends VpnService {
                 Thread pt = new Thread(() -> acceptProxy(ps), "q07-hud-proxy");
                 pt.setDaemon(true);
                 pt.start();
+            } else {
+                ServerSocket cs = new ServerSocket();
+                cs.setReuseAddress(true);
+                cs.bind(new InetSocketAddress("0.0.0.0", CTRL_PORT), 20);
+                ctrlServer = cs;
+                Thread ct = new Thread(() -> acceptCtrl(cs), "q07-hud-ctrl");
+                ct.setDaemon(true);
+                ct.start();
             }
 
             if (stopRequested) { stopBridge("cancelled"); return; }
@@ -262,6 +283,10 @@ public final class HudProxyVpnService extends VpnService {
             b.setSession("Q07HudBridge");
             b.addAddress(HUD_IP, 32);
             b.addRoute(HUD_IP, 32);
+            if (mode == MODE_SNIFF) {
+                b.addAddress(CTRL_IP, 32);
+                b.addRoute(CTRL_IP, 32);
+            }
             b.setMtu(1500);
             ParcelFileDescriptor fd = b.establish();
             if (fd == null) throw new IllegalStateException("establish null");
@@ -284,6 +309,7 @@ public final class HudProxyVpnService extends VpnService {
         running = false;
         closeQuietly(sinkServer); sinkServer = null;
         closeQuietly(proxyServer); proxyServer = null;
+        closeQuietly(ctrlServer); ctrlServer = null;
         for (Socket s : sockets) closeQuietly(s);
         sockets.clear();
         ParcelFileDescriptor fd = tun; tun = null;
@@ -442,10 +468,40 @@ public final class HudProxyVpnService extends VpnService {
         }
     }
 
+    private volatile long sniffLogNs;
+    private volatile int sniffLogLastOp = -1, sniffLogLastCmd = -1;
+
+    private void logSniffMsg(int opcode, int payloadLen, byte[] payload, int cmd) {
+        long now = System.nanoTime();
+        int op = (cmd >= 0 ? 1000 + cmd : opcode);
+        if (op == sniffLogLastOp && now - sniffLogNs < 1_000_000_000L) return;
+        sniffLogNs = now;
+        sniffLogLastOp = op;
+        StringBuilder sb = new StringBuilder();
+        sb.append("ws msg opcode=").append(opcode).append(" len=").append(payloadLen);
+        if (payload != null) {
+            sb.append(" cmd=").append(cmd).append(" head=");
+            int n = Math.min(payload.length, 24);
+            for (int i = 0; i < n; i++) sb.append(String.format("%02x", payload[i] & 0xFF));
+        }
+        Log.i(TAG, sb.toString());
+    }
+
     private void onSniffWsMessage(int opcode, int payloadLen, byte[] payload) {
-        if (opcode != 2 || payload == null || payloadLen < 2) return;
-        if ((payload[0] & 0xFF) != 0x7F) return;
+        if (payload == null) {
+            logSniffMsg(opcode, payloadLen, null, -1);
+            return;
+        }
+        if (opcode != 2 || payloadLen < 2) {
+            logSniffMsg(opcode, payloadLen, payload, -1);
+            return;
+        }
         int cmd = payload[1] & 0xFF;
+        if ((payload[0] & 0xFF) != 0x7F) {
+            logSniffMsg(opcode, payloadLen, payload, -1);
+            return;
+        }
+        if (cmd != 3) logSniffMsg(opcode, payloadLen, payload, cmd);
         int w = 0, h = 0;
         if (cmd == 3) {
             if (payloadLen < 6) return;
@@ -584,6 +640,118 @@ public final class HudProxyVpnService extends VpnService {
         }
     }
 
+    // ---------------------------------------------------------------- 10001 control channel sniff
+
+    private void acceptCtrl(ServerSocket ss) {
+        while (running && mode == MODE_SNIFF && !ss.isClosed()) {
+            try {
+                Socket c = ss.accept();
+                try { c.setTcpNoDelay(true); } catch (Throwable ignored) {}
+                sockets.add(c);
+                Thread t = new Thread(() -> handleSniffCtrl(c), "q07-hud-ctrl-io");
+                t.setDaemon(true);
+                t.start();
+            } catch (Throwable t) {
+                if (running && !ss.isClosed() && !(t instanceof SocketException)) {
+                    Log.w(TAG, "ctrl accept: " + t);
+                }
+            }
+        }
+    }
+
+    private void handleSniffCtrl(Socket c) {
+        Socket up = null;
+        try {
+            Log.i(TAG, "ctrl conn from " + c.getRemoteSocketAddress());
+            up = openUpstream(CTRL_IP, CTRL_PORT, CTRL_SRC_IP);
+            if (up == null) {
+                closeQuietly(c);
+                return;
+            }
+            sockets.add(up);
+            final Socket fc = c, fu = up;
+            Thread back = new Thread(() -> pump(fu, fc), "q07-ctrl-back");
+            back.setDaemon(true);
+            back.start();
+            CtrlSniffParser parser = new CtrlSniffParser(this::onCtrlFrame);
+            InputStream in = c.getInputStream();
+            OutputStream out = up.getOutputStream();
+            byte[] buf = new byte[8192];
+            int n;
+            while (running && mode == MODE_SNIFF && (n = in.read(buf)) >= 0) {
+                if (n == 0) continue;
+                out.write(buf, 0, n);
+                parser.feed(buf, 0, n);
+            }
+        } catch (Throwable t) {
+            if (running) Log.w(TAG, "ctrl io: " + t);
+        } finally {
+            if (up != null) sockets.remove(up);
+            sockets.remove(c);
+            closeQuietly(up);
+            closeQuietly(c);
+        }
+    }
+
+    private void onCtrlFrame(int type, byte[] payload, int len) {
+        if (payload == null || len <= 0 || len > 256 * 1024) return;
+        try {
+            String json = new String(payload, 0, len, "UTF-8").trim();
+            if (!json.startsWith("{") || !json.contains("\"navigation_icon\"")) return;
+            JSONObject o = new JSONObject(json);
+            int icon = o.optInt("navigation_icon", 0);
+            int dist = o.optInt("distance_intersection", 0);
+            String road = o.optString("nextRouteName", "");
+            Log.i(TAG, "nav type=" + type + " icon=" + icon + " dist=" + dist + " road=" + road);
+            lastSniffNavJson = json;
+            SniffListener l = sniffListener;
+            if (l != null) {
+                try { l.onNav(json); } catch (Throwable ignored) {}
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static final class CtrlSniffParser {
+        interface Sink { void onFrame(int type, byte[] payload, int len); }
+        private static final int HDR = 16, TAIL = 4;
+        private final Sink sink;
+        private byte[] buf = new byte[8192];
+        private int len;
+
+        CtrlSniffParser(Sink sink) { this.sink = sink; }
+
+        void feed(byte[] data, int off, int n) {
+            if (len + n > buf.length) buf = Arrays.copyOf(buf, Math.max(buf.length * 2, len + n));
+            System.arraycopy(data, off, buf, len, n);
+            len += n;
+            int pos = 0;
+            while (len - pos >= HDR) {
+                if ((buf[pos] & 0xFF) != 0xA5 || (buf[pos + 1] & 0xFF) != 0xFF
+                        || (buf[pos + 2] & 0xFF) != 0x5A || (buf[pos + 3] & 0xFF) != 0xFF) {
+                    pos++;
+                    continue;
+                }
+                int type = ((buf[pos + 4] & 0xFF) << 24) | ((buf[pos + 5] & 0xFF) << 16)
+                        | ((buf[pos + 6] & 0xFF) << 8) | (buf[pos + 7] & 0xFF);
+                int plen = ((buf[pos + 8] & 0xFF) << 24) | ((buf[pos + 9] & 0xFF) << 16)
+                        | ((buf[pos + 10] & 0xFF) << 8) | (buf[pos + 11] & 0xFF);
+                if (plen < 0 || plen > 2 * 1024 * 1024) { pos++; continue; }
+                int total = HDR + plen + TAIL;
+                if (len - pos < total) break;
+                byte[] payload = new byte[plen];
+                System.arraycopy(buf, pos + HDR, payload, 0, plen);
+                try { sink.onFrame(type, payload, plen); } catch (Throwable ignored) {}
+                pos += total;
+            }
+            if (pos > 0) {
+                System.arraycopy(buf, pos, buf, 0, len - pos);
+                len -= pos;
+                if (len > 1024 * 1024) len = 0;
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- proxy to real HUD
 
     private void acceptProxy(ServerSocket ss) {
@@ -645,9 +813,13 @@ public final class HudProxyVpnService extends VpnService {
     }
 
     private Socket openUpstream() {
+        return openUpstream(HUD_IP, HUD_PORT, SRC_IP);
+    }
+
+    private Socket openUpstream(String ip, int port, String srcIp) {
         Socket s = new Socket();
         try {
-            s.bind(new InetSocketAddress(SRC_IP, 0));
+            s.bind(new InetSocketAddress(srcIp, 0));
             try { s.setSendBufferSize(1024 * 1024); } catch (Throwable ignored) {}
             try { s.setTcpNoDelay(true); } catch (Throwable ignored) {}
             try { protect(s); } catch (Throwable t) { Log.w(TAG, "protect: " + t); }
@@ -658,12 +830,13 @@ public final class HudProxyVpnService extends VpnService {
                 Log.w(TAG, "bindDevice: " + t);
             }
             long t0 = System.currentTimeMillis();
-            s.connect(new InetSocketAddress(HUD_IP, HUD_PORT), 3000);
-            Log.i(TAG, "upstream connected " + s.getLocalSocketAddress()
+            s.connect(new InetSocketAddress(ip, port), 3000);
+            Log.i(TAG, "upstream connected " + ip + ":" + port + " "
+                    + s.getLocalSocketAddress()
                     + " in " + (System.currentTimeMillis() - t0) + "ms");
             return s;
         } catch (Throwable t) {
-            Log.w(TAG, "upstream failed: " + t);
+            Log.w(TAG, "upstream failed " + ip + ":" + port + ": " + t);
             closeQuietly(s);
             return null;
         }
