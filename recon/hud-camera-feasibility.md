@@ -657,4 +657,4 @@ new Thread(() -> Native.attachSurface(1, 250, 220, null, null)).start();
 - 修复：`CameraOverlay.warmCapture(side)` 先在隐藏窗口里启动该侧 RTSP（不显示、不动另一侧预连）；`Q07Plugin.startHudAutoSide` 在复合路径先调用 `warmCapture` 并后台轮询 `hasRenderedFrame(side)`（20ms 间隔，最长 6s，期间保持原车 SR 直连），首帧渲染完成后再启动 `HudProxyVpnService`、`LaneSrCapture` 与 `HudTestPush` 合成。实车冷左转验证：`prewarm camera side=1` 0.63s 后 `prewarm done ready=true` 才 `bridge up`，约 0.25s 内发出首帧合成。
 ### 11.8 合成 SR 垂直居中
 
-- 用户对比：合成后的左 SR 比原车 HUD SR 偏上。原车 QNX HUD 在 254 高画面区内垂直居中显示 250×220 SR（上下各留 17px）；`LaneSrCapture.fillFrameLeft` 原先把 view1 贴在 y=0 顶部。已改为 `yOff=(outH-height)/2`，水平仍在 x=0 左侧，与原车一致。
+- 用户对比：合成后的左 SR 比原车 HUD SR 偏上；先改为垂直居中仍偏上，确认原车 HUD 是把 250×220 SR **贴底**显示在 254 高画面区内（顶部留 34px、底部对齐）。`LaneSrCapture.fillFrameLeft` 改为 `yOff=outH-height`，水平仍在 x=0 左侧。
