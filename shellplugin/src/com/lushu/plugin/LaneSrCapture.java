@@ -709,8 +709,9 @@ final class LaneSrCapture {
         synchronized (lock) {
             if (frameSeq == 0) return false;
             int rb = width * 2;
+            int yOff = Math.max(0, (outH - height) / 2);
             for (int y = 0; y < height; y++) {
-                int dst = payloadOffset + (outH - 1 - y) * outRowBytes;
+                int dst = payloadOffset + (outH - 1 - (yOff + y)) * outRowBytes;
                 System.arraycopy(rgb565, y * rb, frame, dst, rb);
             }
             return true;

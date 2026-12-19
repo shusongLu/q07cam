@@ -655,3 +655,6 @@ new Thread(() -> Native.attachSurface(1, 250, 220, null, null)).start();
 
 - 问题：左转默认未预连 RTSP，旧流程先启 VPN 桥接（截断原车 HUD SR）再等 `HudTestPush` 摄像头首帧；左侧 RTSP 建连+解码约 0.6~1.3s，期间 HUD 原车 SR 已消失，直到合成首帧出来才一起出现。
 - 修复：`CameraOverlay.warmCapture(side)` 先在隐藏窗口里启动该侧 RTSP（不显示、不动另一侧预连）；`Q07Plugin.startHudAutoSide` 在复合路径先调用 `warmCapture` 并后台轮询 `hasRenderedFrame(side)`（20ms 间隔，最长 6s，期间保持原车 SR 直连），首帧渲染完成后再启动 `HudProxyVpnService`、`LaneSrCapture` 与 `HudTestPush` 合成。实车冷左转验证：`prewarm camera side=1` 0.63s 后 `prewarm done ready=true` 才 `bridge up`，约 0.25s 内发出首帧合成。
+### 11.8 合成 SR 垂直居中
+
+- 用户对比：合成后的左 SR 比原车 HUD SR 偏上。原车 QNX HUD 在 254 高画面区内垂直居中显示 250×220 SR（上下各留 17px）；`LaneSrCapture.fillFrameLeft` 原先把 view1 贴在 y=0 顶部。已改为 `yOff=(outH-height)/2`，水平仍在 x=0 左侧，与原车一致。
