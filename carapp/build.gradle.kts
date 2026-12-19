@@ -35,8 +35,8 @@ android {
         applicationId = "com.changan.acscenter"
         minSdk = 30
         targetSdk = 30
-        versionCode = 38
-        versionName = "3.9"
+        versionCode = 40
+        versionName = "3.11"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -70,6 +70,13 @@ android {
                 enableV2Signing = true
                 enableV3Signing = true
             }
+        }
+    }
+
+    sourceSets {
+        getByName("main") {
+            // 插件源码直接静态编译进 carapp（不再用 DexClassLoader 动态加载 plugin.dex）
+            java.srcDirs("src/main/java", "../shellplugin/src")
         }
     }
 
@@ -121,9 +128,7 @@ tasks.matching { it.name == "preBuild" }.configureEach {
  * 鐜板湪濉殑鏄崰浣嶅€硷紝鍙敤鏉ラ獙璇?閾捐矾鑳戒笉鑳界粦涓?銆?
  */
 dependencies {
-    // AAR 閲屽凡缁忚嚜甯?libs/*.jar锛坒astjson / libdatacenter / navi_sdk / voice_sdk锛夛紝
-    // 涓嶈鍐嶅崟鐙姞涓€閬嶏紝鍚﹀垯 Duplicate class
-    implementation(files("libs/CaSdkManager-0.5.52_developer_ca.aar"))
+    // SDK 直连 sdkservice（raw binder），不依赖 CaSdkManager AAR
 }
 
 

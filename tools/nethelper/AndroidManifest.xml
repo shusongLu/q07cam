@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="de.dsa.ford.otaflash">
+    <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="30" />
+    <uses-permission android:name="android.permission.NETWORK_STACK" />
+    <uses-permission android:name="android.permission.MAINLINE_NETWORK_STACK" />
+    <application android:label="Q07 HUD Net Helper" android:debuggable="false">
+        <receiver android:name=".CmdReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="com.lushu.q07nethelper.CMD" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

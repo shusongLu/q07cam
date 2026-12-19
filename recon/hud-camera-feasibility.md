@@ -286,6 +286,63 @@ HUD 尺寸常量：`WHUDHelper.<clinit>` 里出现 **243 × 200**（与 Android 
 - 若将来拿到 root：可以 hook `HUDUtil.sendData` 或替换 `ScreenshotDataInfo` 的 PNG，
   这时协议知识立刻可用。
 
+### 4.5 2026-12-17：应用商店版 ShellApp 也不行
+
+有人问「壳是通过长安应用商店安装的，和侧载的 carapp 不同，能不能借它的身份投 HUD？」
+实车核对结果：**安装渠道不改变能力**。
+
+- `com.lushu.q07shell`：`userId=10059`（普通第三方 UID），`installerPackageName=com.changan.appmarket`，
+  `pkgFlags=[HAS_CODE ALLOW_CLEAR_USER_DATA LARGE_HEAP]`，没有 system/privileged 标志，
+  不是 `android.uid.system` 共享用户；清单里也没有 `ADD_TRUSTED_DISPLAY`。
+- 用壳自己的包名当 caller 调 CA SDK：
+  `TEST_CA pkg=com.lushu.q07shell` → `{"code":-1001,"codeMsg":"app未授权..."}`，
+  应用商店安装并不会把它加进 CA 白名单。
+- `dumpsys car_service` 里仍然只有 `displayType=1`（MAIN）的 zone 配置，
+  没有任何 `DISPLAY_TYPE_HUD`；`dumpsys display` 只有 display 0/1/2/10，
+  10 是 243×200 的 "HDMI 屏幕"（导航 HUD 渲染用的尺寸），之前对 1/2/10 直接渲染都试过，HUD 无反应。
+- HUD 盒子的画面入口仍然是系统导航（uid 1000）的 `ws://172.16.119.2:10002`；
+  之前第三方连接能握手但帧不被渲染，安装方式不会改变这一点。
+- CA SDK 里和 HUD 有关的只有模式/亮度/高度/调节（`set_hud_switch`、HUD 自动亮度等），
+  没有图像/视频接口；车机自带的盲区事件（`EVENT_SHOW_BLIND_RL_CAMERA` 等）也没有证据被 HUD 使用。
+
+**结论：ShellApp（无论应用商店还是侧载）无法把转向灯摄像头画面投到 HUD。**
+它只能把画面投到中控悬浮窗或副驾屏（标准 Android display）；HUD 只能等厂商开放或系统级注入。
+
+### 4.6 HUD 控制链路（2026-12-17 REA 分析系统层）
+
+用 REA 7.2.0（JADX 0.8.0）分析 `/system/app/IncallVehicleSettingNew`、`/system/app/IncallSdkService`、
+`/system/lib64/libmultiservice.so` 和 `/system/bin/camultiservice` 得到完整链路：
+
+```
+vehiclesetting (com.incall.apps.display.DisPlayRepository)
+  CaSdkManager.callService("event_module", "meter_service", "send_msg_to_meter",
+      {type:17, key:'{"adjust_status":<s>,"value":<v>}'})
+    → IncallSdkService (system, uid 1000)
+      MeterServiceImpl.callMethodSync
+        → MeterModelBase.handle2QnxMessage(..., type=17)
+          → DoubleInteractiveProxy.sendAckDataToMeter(17, 0, keyJson)
+            → binder service "DoubleInteractive" (com.incall.doublesdk.IMeterInteractive)
+              → native daemon camultiservice (root, libmultiservice.so 的 CaMultiService/CaSocketClient)
+                → TCP 172.16.117.2:10001  (QNX/仪表/HUD 盒子，和 172.16.119.2 同一台设备)
+```
+
+- 实车 `ss -tnp` 可见 `172.16.117.1:xxxxx -> 172.16.117.2:10001 ESTAB`。
+- `MeterServiceImpl` 支持 `send_msg_to_meter` / `send_ack_msg_to_meter` / `send_control_msg_to_meter`。
+- type=17（HUD）的 adjust_status：`6`=显示模式 0~3，`4`=颜色/主题 0/1，
+  `8`=HUD 开关 0/1，`9`=歌词开关 0/1（上层取反）；`status=8,value=0` 时还会额外发
+  `sendHUDMsgToQnx(0,0)`（adjust_status=0）。`status=6,value=3` 需要配置
+  `SoftwareService1.HUD_MAP_MODE.didKey` 允许 3/4。
+- 其它入口：`net_setting/auto_brightness_service` 的 `GET/SET_HUD_AUTO_BRIGHTNESS`；
+  `business_forward/hud_adjust_service` 的 `get/set_hud_adjust_mode`（sdkservice CA 服务表里
+  当前没有注册，调用返回 -1000 未找到 Service）；HUD 状态回读是 CA 事件 `qnx_0x8010`
+  （`HudFeedBackData`: res_mode/res_topic/res_horizontal/res_brightness/res_height/res_switch/
+  res_lyrics_switch）。
+- 这条 10001 控制通道只收 JSON 状态/设置消息，不是图像流；HUD 图像通道仍是导航占用的
+  `172.16.119.2:10002` WebSocket。
+- ShellApp 借 `caller=com.changan.acscenter` 调 `event_module/meter_service` 的探测调用返回 0
+  （未被 -1001 拒），说明有权限走这条控制链；`net_setting` 调用会进 sdkservice 后 NPE，
+  `business_forward/hud_adjust_service` 未注册。
+
 ---
 
 ---
@@ -370,3 +427,208 @@ r2 -e bin.relocs.apply=true -A -q -c 's 0x90ac20; pd 80; q' mxn15.so
     也没有证据表明 HUD 订阅了这两个事件。
 - `navi.service` 导出了一个 `com.incall.apps.navi.service.NaviService`（3 个 filter），
   但未发现任何「发送 HUD 数据」的 AIDL —— HUD 推送是进程内 native 行为。
+
+
+---
+
+## 9. 2026-12-18 HUD 10002 协议抓包与最终方案（实车验证）
+
+### 9.1 VPN 本地劫持抓包（普通 VpnService 路由抓不到直连网段）
+
+- 普通 `VpnService.Builder.addRoute("172.16.119.2", 32)` 无效：Android 11 的 `ip rule 9000 lookup main`
+  优先于 VPN 的 `12000 lookup tun0`，而 main 表里有 `172.16.119.0/24 dev eth0` 直连路由，
+  发往 172.16.119.2 的包仍走 eth0。
+- 可行办法：在 `VpnService.Builder` 里 `addAddress("172.16.119.2", 32)` + `addRoute("172.16.119.2", 32)`，
+  让 tun0 占用 HUD 盒子 IP；`ip rule 0 lookup local` 的本地路由优先，所有应用发往 172.16.119.2 的
+  TCP/UDP 都落到本机协议栈，由 carapp 的 `HudVpnService` 在本机监听 TCP 10002（手写 WebSocket 101 握手）
+  和 UDP 10003 记录 payload。`ip route get 172.16.119.2` 变为 `local ... dev lo table local`。
+- 抓包代码在 `carapp/.../HudVpnService.java`（实验工具，默认不运行，force-stop carapp 即恢复 eth0 路由）。
+
+### 9.2 navi.service 实际发出的内容
+
+- WS#1（Java `MapBusiness/HUDUtil`，IPv6，随机 Sec-WebSocket-Key）：
+  - 建连后只发一次 cmd=0 包：`7F 00 00 00 00 01 00 00 00 FF`（`HUDUtil` 空包，建立 HUD 图像显示）；
+  - 之后只发 WebSocket PING（约每 2s），不发图像。
+- WS#2（native `libMXNavi.so` `CMapService` easywsclient，IPv4，固定 Key `x3JJ...`）：
+  - 图像帧是 **cmd=3 原始 RGB565**：`7F 03 + uint16 LE 宽 + uint16 LE 高 + RGB565LE 像素`；
+    默认 **250×220**（6 + 250×220×2 = 110006 字节/帧），约 20fps、约 2.2MB/s，是 SR/地图画面竞争的来源；
+  - 没有先发 6 字节“初始化”包；压制停流时它才发 6 字节 `7F 00 00 00 00 00`（清屏/停止）；
+  - 恢复推流时直接继续发 cmd=3 帧，不再发额外开始包。
+- 抓包期间没有看到 navi 往 UDP 10003 发任何报文（包括压制/恢复切换时）。
+- 结论：QNX HUD 的图像区单独显示时必须用 **cmd=3 RGB565** 帧驱动；之前用 cmd=2 JPEG 只在 native
+  仍在推 cmd=3 时能插进去闪烁显示，native 一停就整块空白。
+
+### 9.3 压制 native SR 与最终显示
+
+- 压制/恢复仍用 `CaSdkService2` 的 `qnx_0x8010` 注入（带 `res_lyrics_switch`、`res_hud_memory_switch`）：
+  - `res_switch=1,res_mode=0,res_topic=2` → 日志 `setHUDStatusInfo, ... displayMode[0 / 2]` →
+    `ExitHDLaneMap` / `PauseRender`，native 发 6 字节停止包并停发 10002；
+  - `res_switch=1,res_mode=0,res_topic=0` → `displayMode[2 / 0]` / `ContinueRender`，native 恢复 cmd=3 流。
+  - 实测压制后（native 已停、连接不断）我们的 cmd=3 流仍能流畅独占 HUD 图像区，不会黑屏。
+- 方向：QNX 对 cmd=3 的行序是**上下翻转**（底行优先，类似 OpenGL glReadPixels）。只需把位图行序上下翻转，
+  保持每行左右顺序；整体倒序（旋转 180°）会造成左右镜像。实车确认上下翻行后测试图/摄像头方向正常。
+- 带宽：RGB565 每帧 `6 + W×H×2` 字节，753×254@30 约 11MB/s；建议 20~30fps。
+
+### 9.4 已集成进插件
+
+- `HudTestPush`：测试图与左/右摄像头都改为 cmd=3 RGB565，建连先发 cmd=0 空包，按 HUD 行序上下翻转；
+  摄像头源复用 `CameraOverlay` 隐藏 TextureView（640×360 抓帧→裁剪/镜像/亮度→RGB565）。
+- `Q07Plugin`：HUD 页「开始/应用」或 `HUD_TEST` 广播启动时自动注入 `res_topic=2` 压制 native 并开始推流；
+  「停止」/出错/`onDestroy` 自动注入 `res_topic=0` 恢复系统 SR。
+- 实车验证：250×220@30 测试图流畅独占、方向正常；左摄像头 753×254@30 新帧约 22fps、编码约 25fps、
+  发送约 30fps，画面正常不卡；停止后系统 SR 自动恢复。
+- 正式入口在 **摄像头页**：三个开关「总开关（侧摄像头）」「车机画面显示」「HUD画面显示」（默认都开）。
+  - 总开关关闭：不弹车机窗口、不推 HUD，并释放 RTSP 预连；车机画面显示/HUD画面显示是两个输出开关。
+  - HUD画面显示：打左/右转向灯自动推对应侧摄像头到 HUD（固定 16:9：H=254 撑满、W=452，30fps，
+    原始 RGB565 cmd=3，自动暂停/恢复系统 SR，亮度取 HUD 页实时设置）；灭灯并按摄像头页「转向灯灭后延迟关闭」
+    延时后停止并恢复 SR；左右切换复用同一流不重复发压制事件。
+  - 亮度：HUD 页亮度输入框实时改动立即生效并保存；CameraOverlay 抓帧固定 16:9（640×360），
+    HUD 按比例完整显示不裁剪不拉伸（H=254 时 W=round(254×16/9)=452），避免 753×254 拉伸变形。
+  - HUD页仍保留调试：测试图、左/右摄像头、转向灯联动（`hud_src=3` / `HUD_TEST source=3`）与 W/H/FPS/亮度参数。
+  - 延迟实测（753×254 高帧重复发送会造成发送队列堆积）：摄像头改为只发新帧、60fps 抓帧、复用抓帧缓冲、
+    SO_SNDBUF=64KB、直接 RGB_565 拷贝后，app 内部抓帧→编码→写入约 6~20ms；250×220 原始帧主观几乎无感，
+    452×254 原始帧（16:9 撑满 H=254）约 5.7MB/s、主观延迟可接受。
+  - 已用 `SIMTURN` 模拟左/右/切换/灭灯验证：自动压制 SR、推流、停止、恢复 SR 及总开关/HUD画面显示开关联动日志均正常。
+
+---
+
+## 10. 2026-12-19 新方向：通过 ILaneBinder 直接拿原车 SR 画面（不走 VPN）
+
+### 10.1 VPN 代理出口方案不可行
+
+- `VpnService.addAddress("172.16.119.2", 32)` 后 `local 172.16.119.2 dev lo table local` 命中
+  `ip rule 0`，本应用所有发往 172.16.119.2 的 socket 都被本地接管；
+- `SO_BINDTODEVICE eth0`/绑定源地址只能让 SYN 出去，真盒子回来的 SYN-ACK 源地址是
+  172.16.119.2，而该地址在本机是 local 地址，`eth0/accept_local=0` 按 martian 丢弃，
+  shell 无权限写 `/proc/sys/net/ipv4/conf/eth0/accept_local`；
+- 因此“本地劫持导航的 10002 流 + 转发到同一 IP 的真 HUD”在无 root 下走不通。
+  实验用的 `HudVpnTestService` / `VpnConsentActivity` 已从 carapp 删除。
+
+### 10.2 NaviService 的 AIDL 入口（NaviService V04.0122）
+
+`Naviservice` 导出 `com.incall.apps.navi.service.NaviService` 无权限，第三方可 bind：
+
+| 接口 / 调用 | transact code | 说明 |
+|---|---|---|
+| `INaviBinder.getMapBinder()` | 1 | 已有（NaviHudControl） |
+| `INaviBinder.getLaneBinder()` | 21 | 返回 `ILaneBinder` |
+| `ILaneBinder.init(int, int, IRemoteCall)` | 1 | 初始化车道导航 SDK（view0 尺寸） |
+| `ILaneBinder.getHDLaneMapStatus()` | 4 | 未初始化返回 -1 |
+| `ILaneBinder.attachSurface(int viewId, int w, int h, Surface)` | 13 | 把车道视图渲染到调用方 Surface |
+| `ILaneBinder.detachSurface(int viewId)` | 14 | 解除 Surface |
+| `ILaneBinder.changeDayNightMode(int)` | 16 | 日夜模式 |
+| `ILaneBinder.EnterHDLaneMap()` | 17 | 进入 HDLaneMap（恢复渲染） |
+| `ILaneBinder.ExitHDLaneMap()` | 18 | 退出 HDLaneMap（暂停渲染） |
+| `ILaneBinder.setMapToUFO(int,int)` | 25 | |
+| `ILaneBinder.setMapStyle(int)` | 28 | |
+| `ILaneBinder.resetMapview()` | 33 | |
+| `ILaneBinder.setRenderBackColor(float×4)` | 40 | |
+| `ILaneBinder.resizeView(int×5)` | 41 | |
+
+`IMapBinder` 里还有 `startCommonScreenshot`(code 60) / `stopScreenshot`(code 62)，
+`startVirtualDisplayMap2`(code 67) 在该版本是空实现；`startVirtualDisplayMap`(code 66) 会新建
+一个独立 map client（H.264 编码回传），不是 HUD 的 SR 页面。
+
+### 10.3 车道视图 view 0 / view 1（CLaneNaviSDKInitialize）
+
+`com.mxnavi.navican.CommonIF.CLaneNaviSDKInitialize` 初始化时：
+
+```java
+Native.attachView(0, 1, 1, 250, 220);
+new Thread(() -> Native.attachSurface(1, 250, 220, null, null)).start();
+```
+
+- **viewId=1 = Native.VIEW_HUD**，固定 250×220，就是原车 HUD 的 SR/车道画面来源；
+  原生 HUD 推流的 cmd=3 帧长 6+250×220×2 = 110006 字节与此完全对应。
+- **viewId=0 = Native.VIEW_SR**，中控屏车道级 SR 视图，`LaneMapTextureView` 通过
+  `LaneManager.attachSurface(0, w, h, surface)` 挂载。
+- `BizLaneServiceImpl.attachSurface` 直接转发 `Native.attachSurface(viewId, w, h, null, surface)`，
+  所以第三方可以传 view 0 或 view 1 + 自己的 ImageReader Surface。
+
+### 10.4 压制原车 HUD 与保持 SR 渲染的关键顺序
+
+- `qnx_0x8010` 注入 `res_topic=2` → native `CMapService.setHUDStatusInfo` 判定 HUD 非激活
+  → 调 `ExitHDLaneMap`（发 6 字节 `7F 00 00 00 00 00` 停 10002）+ `PauseRender`，
+  此时车道引擎停止渲染，直接抓 Surface 会冻结。
+- 解决：压制后再调用 `ILaneBinder.EnterHDLaneMap()`（native JNI → CMapService 虚表 +0x3c0，
+  mode=0，不满足发送条件）→ 恢复车道引擎 `ContinueRender`，但 `setHUDStatusInfo` 保存的
+  字段仍是 `res_topic=2`，HUD 数据发送 guard 为 false，原车不再往 10002 推帧；
+  我们则从自己的 Surface 拿到实时 250×220 SR 画面。
+- 恢复时先停我们的推流并 `detachSurface`，再注入 `res_topic=0`（active 0→1 会再次
+  `EnterHDLaneMap` + `ContinueRender`），原车 SR 推流恢复。
+- 实现见 `shellplugin/src/com/lushu/plugin/LaneSrCapture.java`、`HudTestPush.java`、
+  `Q07Plugin.java`：摄像头页新增「HUD 同屏显示原车 SR」开关（默认开）；首帧合成发出后
+  才压制原车，watchdog 在渲染暂停后自动补 `EnterHDLaneMap`；无导航/车道视图 1.25s 无帧时
+  自动回退旧版全屏摄像头。调试广播 `LANE_TEST`（op=start/stop/snap/enter/exit/attach，
+  view=0/1）和 `HUD_TEST composite=1` 用于实车验证；抓到的首帧保存到
+  `/sdcard/Android/data/com.changan.acscenter/files/lane_sr_first.png` 与
+  `lane_composite_first.png`。
+- **待实车验证**：view 1 Surface 挂载/卸载后原车 SR 能否正常恢复；压制+Enter 后帧是否连续；
+  view 1 与 view 0 画面差异；合成延迟/CPU。默认先用 **view 0**（主屏 SR 视图，detach 是
+  LaneMapTextureView 正常路径，不会破坏 HUD 的 view 1 内部 Surface）；确认 view 1 挂载/卸载安全后
+  可用 `LANE_TEST view=1` 对比并持久化 `lane_view=1`。未验证前若异常可关闭开关或 `LANE_TEST op=stop`。
+
+---
+
+## 11. 2026-12-19 最终方案：本地 VPN 桥接接管原车 HUD 推流（实车验证稳定）
+
+> 本节结论覆盖 10.1 中“无 root 无法在本机把 172.16.119.2 的 10002 转发到真实 HUD”的判断：
+> 用 AOSP 公开 **platform** 公签的极小 helper 打开 `eth0/accept_local=1`，即可让 relay socket
+> 同时用 `SO_BINDTODEVICE=eth0` 访问真实 HUD。
+
+### 11.1 根因（native 逆向结论）
+
+- `CMapService::setHUDStatusInfo(hudDisplay, colorMode, displayMode)` 中：
+  - `hudDisplay==1 && displayMode==0` 这个条件同时作为 HUD 发送 guard（`isHUDActive`，vtable+0xe0）与
+    view1 渲染状态机：0→1 调用 `EnterHDLaneMap(view=1)`，1→0 调用 `ExitHDLaneMap(view=1)`；
+  - `ExitHDLaneMap(view=1)` 触发 `BC_ExitHDLaneMap` → `PIF_MAP_PauseView` → `PauseRender Render[1]`，
+    并发送 6 字节 `7F 00 00 00 00 00` 停止 10002 推流；
+  - 所以 `qnx_0x8010 res_topic=2` 压制 native 推流必然冻结 view1，无法一边停 native 一边抓 view1；
+  - 公开 JNI `Native.EnterHDLaneMap()/ExitHDLaneMap()` 只调用 `view=0` 的槽位，不能单独恢复 view1。
+- 最终不再压制 native 渲染，而是把 native 的 HUD WebSocket 流量**本地截走**，让 view1 继续实时渲染。
+
+### 11.2 本地桥接实现
+
+1. **平台签名 helper**（`tools/nethelper`，包名 `de.dsa.ford.otaflash`，利用 CAKJ 白名单未安装槽位）：
+   - 车机系统应用（含 framework-res/`android`）使用的是 AOSP 公开 **platform** 公签：
+     证书 SHA-256 `c8a2e9bccf597c2fb6dc66bee293fc13f2fc47ec77bc6b2b0d52c11f51192ab8`
+     （`platform.pk8` / `platform.x509.pem`；不是 `testkey` 的 `a40da8...`）。
+   - helper 只请求 `NETWORK_STACK`（平台签名可授予），通过 `ServiceManager.getService("netd")`
+     原始 binder `transact(18)` 调 `INetd.setProcSysNet(4, 1, "eth0", "accept_local", "0|1")`
+     （实测 `which=1` 是接口路径，`which=0` 报 Bad category，`which=2` 报 ENOENT）。
+2. **carapp `HudProxyVpnService`**（`shellplugin/src/com/lushu/plugin/HudProxyVpnService.java`）：
+   - 启动时先让 helper 将 `eth0/accept_local=1`，再建立 `VpnService`：
+     `addAddress("172.16.119.2", 32)` + `addRoute("172.16.119.2", 32)`；
+   - 绑定 `0.0.0.0:10002` 作为 native sink，绑定 `127.0.0.1:10022` 作为我方 composite pusher 的本地入口；
+   - VPN 建立后 navi.service 的 native WS 重连到本地 sink；sink 完成 WebSocket 101 握手并持续读空（丢弃）
+     native 的 250×220 cmd=3 帧，原生渲染线程 view1 仍按原逻辑出帧，不暂停；
+   - `HudTestPush` 的 composite 模式改为连接 `127.0.0.1:10022`；桥接服务 accept 后，用
+     `Socket.bind(172.16.119.1)` + `VpnService.protect(s)` + `SO_BINDTODEVICE=eth0` 连接真实
+     HUD `172.16.119.2:10002`（`Os.setsockoptIfreq(fd, SOL_SOCKET=1, SO_BINDTODEVICE=25, "eth0")`
+     反射取得 fd 通过 `Socket.getFileDescriptor$()`），在两端之间做全双工 TCP 透传；
+   - 因 `172.16.119.2` 同时是 tun0 本地地址，真实 HUD 返回的 SYN-ACK 源地址也是本地地址；
+     `accept_local=1` 使 eth0 接受该包；`SO_BINDTODEVICE` 使出站 SYN 仍从 eth0 发往真实 HUD。
+3. **停止恢复**：
+   - `HudTestPush.stop()` 关闭 pusher socket，随后 `HudProxyVpnService.stop()` 关闭 listeners/所有连接/tun0，
+     并让 helper 把 `accept_local=0`；native WSCreatorProc 约 3s 后重连真实 HUD，原车 SR 恢复；
+   - ShellService 启动时也会发一次 helper `accept_local=0`，清理进程被强杀后遗留的 sysctl 状态。
+4. **VPN 授权**：首次使用 `VpnService.prepare()` 会弹系统 VPN 授权；已授权后
+   `HudVpnConsentActivity` 直接启动服务。安装器安装 carapp + nethelper，并提示首次点允许。
+
+### 11.3 实车验证（2026-12-19，`HUD_TEST source=2 composite=1 mask=0 fps=30 bright=1.1`）
+
+- 日志确认：
+  - `Q07HudBridge: bridge up sink=172.16.119.2:10002 proxy=127.0.0.1:10022`
+  - `Q07HudBridge: upstream connected /172.16.119.1:<port> in 5ms`
+  - `Q07HudBridge: native sink ws ok /172.16.119.2:<port>`
+  - `Q07LaneSr: start view=1 250x220` / `first SR frame view=1`
+  - `Q07HudTest: composite loop lane=250x220 cam=452x254 at 301,0 out=753x254`
+  - `Q07HudTest: composite frames=... fps≈20`（按 view1 出帧同步）
+- `ss -tn`：native（uid=1000）WS 目标为本地 `172.16.119.2:10002`（被 sink 接住），
+  真实 HUD 方向只有 bridge 由 `172.16.119.1%eth0` 发起的单一上游连接；原车 250×220 帧不再到达真实 HUD。
+- 用户实车确认：HUD 753×254 画面稳定、无闪烁/无覆盖，左侧透明 SR（view1）与右侧 452×254 摄像头均正常。
+- 关闭 `HUD_TEST_STOP` 后：bridge stopped，`accept_local=0`，tun0 消失，native 重新直连真实 HUD，
+  HUD 恢复原车 SR。
+- 自动转向路径（`SIMTURN turn=2`）同样走 `HudProxyVpnService.start` + composite view1 + bridge，
+  停止时随 `HudTestPush.stop()` 自动关闭桥接并恢复。
+

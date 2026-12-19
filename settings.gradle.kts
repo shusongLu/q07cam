@@ -14,4 +14,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "q07battery"
-include(":core", ":app", ":plugin", ":carapp", ":sysprobe", ":shell")
+include(":core", ":app", ":plugin", ":carapp", ":sysprobe", ":shell", ":installer")

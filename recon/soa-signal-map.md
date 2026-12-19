@@ -297,3 +297,45 @@ PDU[0] × 母线电压（快），只借用 VCU 的方向位定符号。
 
 PDU[0] 的量纲（PDU_CURRENT_SCALE）仍未定死 —— 需要一次"已知功率"对照（插充电桩看桩上 kW）。
 BCU[9] 可作为交叉校验，但它有滞后，不能直接当基准。
+
+
+---
+
+## 11. 2026-12-18 修正：BCU_OPER_PRM 字段语义（来自 sdkservice 反编译）
+
+`DriveModel.getValueBySoa/soaValueToUIValue` 与 `EnergyRecycleModel.getValueBySoa` 的映射：
+
+| BCU 索引 | 含义 | 缩放/说明 |
+|---|---|---|
+| `[0]` | 总电压 | ×0.1 V；CA `totalVoltage` |
+| `[1]` | 总电流 | ×0.1 A，**偏置 10000**；`raw>10000` 放电、`raw<10000` 充电 |
+| `[2]` | SOC | %；CA `batteryLevel` |
+| `[3]` | 剩余可用能量 1 | ×0.1 kWh；CA `bcuBatteryResEgy1` |
+| `[4]` | 剩余可用能量 2 | ×0.1 kWh；CA `bcuBatteryResEgy2` |
+| `[5]` | 剩余充电时间 | min；CA `chargeRemainTime` |
+| `[6]` | 预约充电剩余时间 | min |
+| `[7]` | 预计加热时间 | min |
+| `[8]` | 电池加热剩余时间 | min |
+| `[9]` | **预计放电剩余时间** | min；CA `resDischargeAllTime`，**不是功率** |
+| `[12]` | 最大放电功率(长时) | ×0.1 kW；CA `batDisChargeMaxLongTime` |
+| `[13]` | 最大放电功率(短时) | ×0.1 kW；CA `batDisChargeMaxShortTime` |
+| `[14..16]` | 最高/最低/平均温度 | ℃ |
+| `[17..19]` | 故障/状态 | — |
+
+关键修正：
+
+- **`BCU[9]` 是预计放电剩余时间，不是电池功率**。实测 `BCU[9]=1305 min`，CA `resDischargeTime=897=round(1305*(64-20)/64)`（`VCU_OPER_PRM[0]=20` 为放电截止 SOC）。关空调时 `BCU[9]` 升到 4121、开空调降到 1282，正说明它是“按当前负载能放多久”，会随负载反向变化且约 25 秒才更新一次。
+- **实时电池电流/功率应使用 `BCU[1]`**：
+  `I(A) = (BCU[1] - 10000) * 0.1`（正=放电，负=充电），
+  `P(W) = BCU[0] * 0.1 * I = BCU[0] * (BCU[1] - 10000) / 100`。
+  实测 500ms 轮询下 `BCU[1]` 连续跳动：`10011~10030`，对应 `413~1126 W`，不再受 `BCU[9]` 25 秒阶跃影响。
+- CA `Vehicle.drive.totalCurrent` 的 `getHmiTotalCurrent(raw)` 在 `raw>10000` 时直接返回 0，所以只显示充电侧（`raw<10000` 时取 `abs(raw*0.1-1000)`），这是车端误导，不是轮询问题。
+- 旧数据页把 `BCU[12]` 当“高压电压”也是错的（它是最大放电功率 0.1kW，实测 149.5 kW）；高压/电池总压应取 `BCU[0]/10`。
+
+### 11.1 QNX 仪表 HMI 通道结论（已实测）
+
+用 raw binder 直连 `CaSdkService2`（绕过 `CaSdkManager.init()` 的云端鉴权卡住问题）：
+
+- `transact(1)`：`ICaSdkService.addEventListener(pkg, "event_module", "qnx_0x8001", listener)`，回调接口 `ICaSdkEventListener.onEvent(String,String)`。
+- `transact(2)`：`callServiceSync(pkg, "event_module", "meter_service", "send_msg_to_meter", "{\"type\":1,\"key\":\"{\\\"HuHmiRequest\\\":2}\"}")`。
+- 返回 `qnx_0x8001` JSON 仅包含仪表/HUD 数据：`limitspeed, speed.speedval, gear.gear, soc.soc, mileage.odo, mileage.dtedisplay, fuel_left_percent, fuel_left_dte, tpms*, ADS_*, warn.warningidx, ...`，**没有电池功率/电流/电压**。因此该通道不能作为电池功率源，已移除临时探测代码。

@@ -49,13 +49,18 @@ public class CameraOverlay {
     private class Side {
         final int idx;
         FrameLayout root;
-        TextureView texture;
+        volatile TextureView texture;
         TextView closeBtn, resizeBtn;
         Surface surface;
         volatile Q07RtspPlayer player;
         WindowManager.LayoutParams lp;
-        boolean added, surfaceReady;
+        volatile boolean added;
+        boolean surfaceReady;
         volatile boolean visible;
+        volatile long renderedFrames;
+        volatile long lastStartAt;
+        volatile boolean starting;
+        boolean pendingShow;
         String mirror = "h";
 
         Side(int idx) { this.idx = idx; }
@@ -72,6 +77,7 @@ public class CameraOverlay {
 
     private int camW, camH, camX, camY;
     private volatile boolean dismissed;
+    private boolean healthScheduled;
 
     public CameraOverlay(Context ctx, SharedPreferences sp) {
         this.ctx = ctx;
@@ -160,15 +166,18 @@ public class CameraOverlay {
             @Override public void onSurfaceTextureAvailable(SurfaceTexture st, int w, int hh) {
                 s.surface = new Surface(st);
                 s.surfaceReady = true;
+                s.renderedFrames = 0;
                 applyMirror(s);
                 Log.i(TAG, "texture available side=" + s.idx + " " + w + "x" + hh);
-                if (s.player == null) startPlayer(s);
+                if (s.player == null || !s.player.isPlaying()) startPlayer(s, true);
             }
             @Override public void onSurfaceTextureSizeChanged(SurfaceTexture st, int w, int hh) {
                 applyMirror(s);
             }
             @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture st) {
                 s.surfaceReady = false;
+                s.renderedFrames = 0;
+                s.pendingShow = false;
                 final Surface old = s.surface;
                 final Q07RtspPlayer oldPlayer = s.player;
                 s.surface = null;
@@ -179,7 +188,15 @@ public class CameraOverlay {
                 }, "q07-cam-stop").start();
                 return true;
             }
-            @Override public void onSurfaceTextureUpdated(SurfaceTexture st) { }
+            @Override public void onSurfaceTextureUpdated(SurfaceTexture st) {
+                s.renderedFrames++;
+                // 未预连的一路（左补盲）：等 TextureView 真正收到第一帧画面更新后再显形，
+                // 否则打灯瞬间会先显示纯黑窗口几百毫秒再出画面。
+                if (s.pendingShow) {
+                    s.pendingShow = false;
+                    applyShown(s);
+                }
+            }
         });
         s.root.addView(s.texture, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
@@ -286,8 +303,10 @@ public class CameraOverlay {
         if (s.added) return;
         ensure(s);
         try {
+            // 隐藏窗口直接保持显示尺寸 camW×camH（alpha 极低），
+            // 打灯 show/hide 只切 alpha，不再 resize SurfaceTexture，避免首帧重新等待
             s.lp = new WindowManager.LayoutParams(
-                    HIDDEN_W, HIDDEN_H,
+                    camW, camH,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
@@ -300,6 +319,7 @@ public class CameraOverlay {
             s.lp.alpha = HIDDEN_ALPHA;
             wm.addView(s.root, s.lp);
             s.added = true;
+            ensureHealthCheck();
             Log.i(TAG, "camera window added side=" + s.idx);
         } catch (Throwable t) {
             Log.e(TAG, "addWindow side=" + s.idx, t);
@@ -321,6 +341,10 @@ public class CameraOverlay {
         } catch (Throwable ignored) {}
         s.added = false;
         s.visible = false;
+        s.renderedFrames = 0;
+        s.lastStartAt = 0;
+        s.starting = false;
+        s.pendingShow = false;
         s.root = null;
         s.texture = null;
         s.closeBtn = null;
@@ -329,23 +353,88 @@ public class CameraOverlay {
     }
 
     private void startPlayer(final Side s) {
+        startPlayer(s, false);
+    }
+
+    private void startPlayer(final Side s, boolean force) {
         if (!s.surfaceReady) return;
         final Surface surf = s.surface;
         if (surf == null) return;
+        if (s.starting) return;
+        if (!force && s.player != null) return;
+        s.starting = true;
+        s.lastStartAt = System.currentTimeMillis();
+        final Q07RtspPlayer old = s.player;
+        if (old != null) s.player = null;
         new Thread(() -> {
             try {
-                if (s.player != null) {
-                    try { s.player.stop(); } catch (Throwable ignored) {}
-                    s.player = null;
+                if (old != null) {
+                    try { old.stop(); } catch (Throwable ignored) {}
                 }
+                if (!s.added || !s.surfaceReady || s.surface != surf) return;
                 Q07RtspPlayer p = new Q07RtspPlayer(ctx, urlOf(s.idx));
                 s.player = p;
                 p.start(surf);
-                Log.i(TAG, "camera start side=" + s.idx);
+                if (!p.isPlaying() || s.player != p || s.surface != surf) {
+                    Log.w(TAG, "camera start failed side=" + s.idx);
+                    try { p.stop(); } catch (Throwable ignored) {}
+                    if (s.player == p) s.player = null;
+                } else {
+                    Log.i(TAG, "camera start side=" + s.idx);
+                }
             } catch (Throwable t) {
                 Log.e(TAG, "startPlayer side=" + s.idx, t);
+                if (s.player != null && !s.player.isPlaying()) s.player = null;
+            } finally {
+                s.starting = false;
             }
         }, "q07-cam-start").start();
+    }
+
+    private void ensureHealthCheck() {
+        if (healthScheduled) return;
+        healthScheduled = true;
+        h.postDelayed(this::healthTick, 1000L);
+    }
+
+    private void healthTick() {
+        healthScheduled = false;
+        try {
+            long now = System.currentTimeMillis();
+            checkSideHealth(left, now);
+            checkSideHealth(right, now);
+            if (left.added || right.added) {
+                healthScheduled = true;
+                h.postDelayed(this::healthTick, 1000L);
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "healthTick: " + t);
+        }
+    }
+
+    private void checkSideHealth(Side s, long now) {
+        if (!s.added || !s.surfaceReady || s.starting) return;
+        if (s.player == null) {
+            if (now - s.lastStartAt > 1200) {
+                Log.i(TAG, "camera retry start side=" + s.idx);
+                startPlayer(s, true);
+            }
+            return;
+        }
+        Q07RtspPlayer p = s.player;
+        if (!p.isPlaying()) {
+            if (now - s.lastStartAt > 2000) {
+                Log.w(TAG, "camera player stopped side=" + s.idx + " -> restart");
+                startPlayer(s, true);
+            }
+            return;
+        }
+        long lr = p.lastRecv();
+        long silent = lr > 0 ? now - lr : now - s.lastStartAt;
+        if (silent > 8000 && now - s.lastStartAt > 4000) {
+            Log.w(TAG, "camera stream stale side=" + s.idx + " silentMs=" + silent + " -> restart");
+            startPlayer(s, true);
+        }
     }
 
     // ---------------------------------------------------------------- 显示 / 隐藏
@@ -353,9 +442,10 @@ public class CameraOverlay {
     private void applyHidden(Side s) {
         if (s.lp == null || s.root == null) return;
         s.visible = false;
+        s.pendingShow = false;
         try {
-            s.lp.width = HIDDEN_W;
-            s.lp.height = HIDDEN_H;
+            s.lp.width = camW;
+            s.lp.height = camH;
             s.lp.x = camX;
             s.lp.y = camY;
             s.lp.alpha = HIDDEN_ALPHA;
@@ -372,6 +462,7 @@ public class CameraOverlay {
         if (s.lp == null || s.root == null) return;
         clampPos();
         s.visible = true;
+        s.pendingShow = false;
         try {
             s.lp.width = camW;
             s.lp.height = camH;
@@ -391,7 +482,19 @@ public class CameraOverlay {
 
     private void ensureSideStart(Side s) {
         addWindow(s);
-        if (s.player == null) startPlayer(s);
+        Q07RtspPlayer p = s.player;
+        boolean dead = p == null || !p.isPlaying();
+        boolean stale = false;
+        if (p != null && p.isPlaying()) {
+            long lr = p.lastRecv();
+            if (lr > 0 && System.currentTimeMillis() - lr > 4000) stale = true;
+        }
+        if (dead || stale) {
+            if (s.renderedFrames > 0 && p != null) {
+                s.renderedFrames = 0;
+            }
+            startPlayer(s, true);
+        }
     }
 
     /** 预连 mask：SIDE_LEFT|SIDE_RIGHT。任何线程可调用。 */
@@ -417,7 +520,19 @@ public class CameraOverlay {
         Side o = side(side == SIDE_LEFT ? SIDE_RIGHT : SIDE_LEFT);
         ensureSideStart(s);
         if (o.added) applyHidden(o);
-        applyShown(s);
+        if (s.pendingShow) return;   // 已在等首帧
+        if (s.player == null || !s.player.isPlaying()) {
+            s.renderedFrames = 0;
+        }
+        if (s.visible || s.renderedFrames > 0) {
+            // 已预连并真正渲染过帧的窗口（右侧）直接显示，不会黑屏
+            applyShown(s);
+        } else {
+            // 第一次启动的摄像头（左侧未预连）：先保持隐藏，等 TextureView 收到第一帧画面再显示
+            applyHidden(s);
+            s.pendingShow = true;
+            Log.i(TAG, "camera waiting first frame side=" + side);
+        }
     }
 
     /** 隐藏两侧（保留预连）。任何线程可调用。 */
@@ -453,6 +568,47 @@ public class CameraOverlay {
         if (left.visible) return SIDE_LEFT;
         if (right.visible) return SIDE_RIGHT;
         return 0;
+    }
+
+    // ---------------------------------------------------------------- HUD 抓帧复用
+
+    /**
+     * HUD 推画面时复用这一侧的隐藏 TextureView：
+     * 确保窗口/解码器存在，并把隐藏窗口临时放大到 w×h（提高 getBitmap 抓到的有效分辨率）。
+     */
+    public void captureBoost(final int sideIdx, final int w, final int hh) {
+        h.post(() -> {
+            try {
+                Side s = side(sideIdx);
+                if (s.root == null || !s.added) addWindow(s);
+                if (s.player == null && s.surfaceReady) startPlayer(s);
+                // 窗口已保持 camW×camH 且预连持续渲染，这里不需要再改布局
+                Log.i(TAG, "captureBoost side=" + sideIdx + " " + w + "x" + hh);
+            } catch (Throwable t) {
+                Log.e(TAG, "captureBoost", t);
+            }
+        });
+    }
+
+    /** HUD 推画面结束：隐藏窗口恢复成 64×36 小尺寸。 */
+    public void captureRelease(final int sideIdx) {
+        h.post(() -> {
+            Side s = side(sideIdx);
+            if (s.added && !s.visible) {
+                applyHidden(s);
+                Log.i(TAG, "captureRelease side=" + sideIdx);
+            }
+        });
+    }
+
+    /** 该侧 TextureView 是否已经真正渲染过至少一帧（不是刚创建时的空黑层）。 */
+    public boolean hasRenderedFrame(int sideIdx) {
+        return side(sideIdx).renderedFrames > 0;
+    }
+
+    /** 取该侧 TextureView（须在主线程调用）。 */
+    public TextureView textureOf(int sideIdx) {
+        return side(sideIdx).texture;
     }
 
     public void release() {

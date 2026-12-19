@@ -102,3 +102,61 @@ private final void getQNXHMIData() {
 - 对照必须**同刻**：车机画面（`screencap`）+ `logcat` 里的原始帧时间戳对齐；
   隔 2 分钟比较会因为快充降流而误判（我第一次就是这么看错的）
 - `uiautomator dump` 对能量 App **无效** —— 它的 UI 是 **Kanzi** 渲染（`libkanzi.so`），不是 Android View
+
+---
+
+## 8. 2026-12-12 补充：官方 SDK 的 `totalCurrent` 也不是放电电流
+
+用 CA SDK 直连 sdkservice 读到 `Vehicle.drive.totalCurrent`（见 `casdk-authority.md` 文末），
+驻车开空调时一直是 `0.0 A`。反编译 sdkservice 的 `DriveModel`：
+
+```java
+private float getHmiTotalCurrent(int raw) {
+    float f = raw * 0.1f - 1000.0f;   // raw=10000 → 0.0
+    return f < 0 ? Math.abs(f) : 0;   // 正负载直接返回 0
+}
+```
+
+- 这个值来自 **HMI/充电侧**，`realTimeCurrent/Voltage` 也同时为 0；
+  驻车时 `chargeRemainTime=-255`（未充电）。
+- 所以它**不能**用来算空调/驱动时的电池包功率；文档的“电池总电流”与车端实现对不上。
+- 面板已改名为“充电电流/充电功率”，未充电时显示“未充电”，不再显示 0.00 kW。
+
+### 2026-12-17 壳插件同样修正
+
+实车反馈：非插枪充电时“电池包功率”有时有值（那是增程器/发电机在给电池充电），
+而行驶过程中一直为 0。原因就是上面 `getHmiTotalCurrent` 只返回值 < 0 的那半段：
+充电侧有电流，放电/驱动侧返回 0。
+
+壳插件 `Q07Plugin` 的数据页/悬浮面板已改：
+
+- 卡片改名“充电功率”，未充电显示“未充电”，不再显示 `0.00 kW` 或猜“放电中”；
+- 电流 tile 改名“充电电流”，充电状态只写“充电中（发电/接桩）/ 未充电”；
+- 行驶服务页的 `totalCurrent` 标签改为“总电流(充电侧)”，并加说明；
+- 结论不变：**动力电池行驶放电功率拿不到**，只能看到充电侧功率。
+
+
+---
+
+## 9. 2026-12-18 定论：实时放电功率 = BCU[0] 总压 × BCU[1] 总电流
+
+`sdkservice` 的 `DriveModel` / `EnergyRecycleModel` 反编译确认了 `BCU_OPER_PRM (0x00419307)` 字段语义，详见 `soa-signal-map.md` §11：
+
+- `BCU[0]` = 总电压 ×0.1 V（CA `Vehicle.drive.totalVoltage` 实测 375.4，对应 raw 3754）
+- `BCU[1]` = 总电流 ×0.1 A，**偏置 10000**：`I = (BCU[1] - 10000) * 0.1 A`，正=放电、负=充电
+- `BCU[9]` = **预计放电剩余时间 min**（不是功率），CA `resDischargeTime` 公式：`round(BCU[9] * (SOC - VCU_OPER_PRM[0]) / SOC)`，其中 `VCU_OPER_PRM[0]=20` 为放电截止 SOC
+- `BCU[12]/[13]` = 最大放电功率长时/短时 ×0.1 kW（不是电压）
+- `BCU[4]` = 剩余可用能量 ×0.1 kWh（实测 20.3 kWh）
+
+因此：
+
+```text
+P电(W) = (BCU[0] / 10) * ((BCU[1] - 10000) / 10)
+       = BCU[0] * (BCU[1] - 10000) / 100
+```
+
+实测 500ms 轮询：`BCU[1]` 在 `10011~10030` 之间连续变动，对应功率 `413~1126 W`，能实时跟随空调/附件负载；`BCU[9]` 同时保持 `1266 min` 不变，进一步证实它是剩余时间而非功率。
+
+CA `Vehicle.drive.totalCurrent` 仍不可用于放电功率：`getHmiTotalCurrent` 在 `raw>10000`（放电）时直接返回 0，仅在 `raw<10000`（充电）时返回 `abs(raw*0.1-1000)`。
+
+数据页已改为：电池功率/电池电流/充放电方向/预计放电时间/剩余可用能量全部来自 BCU 原始数组；充电功率英雄卡仍用 CA 充电侧值。

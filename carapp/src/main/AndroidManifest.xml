@@ -7,60 +7,63 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
-    <!-- 用于临时开启无线 ADB（能不能拿到取决于车机 ROM 的授权策略） -->
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
 
-    <!-- Android 11+ 的包可见性：不声明的话 queryIntentActivities 只能看到极少数应用 -->
+    <!-- Android 11+ 包可见性：插件需要列桌面应用 / 绑定导航与 CA 服务 -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <package android:name="com.lushu.q07shell" />
+        <package android:name="com.incall.apps.navi" />
+        <package android:name="com.incall.apps.navi.service" />
+        <package android:name="com.incall.apps.sdkservice" />
+        <package android:name="com.incall.apps.sdamedia.onlinemusic" />
     </queries>
 
     <application
         android:label="Q07 实时数据"
-        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false"
+        android:largeHeap="true"
+        android:supportsRtl="true"
         android:usesCleartextTraffic="true">
 
         <activity
-            android:name=".MainActivity"
+            android:name="com.lushu.q07shell.MainActivity"
             android:exported="true"
-            android:launchMode="singleTop">
+            android:launchMode="singleTask"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="screenSize|orientation|keyboardHidden|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
 
-        <!-- 长安开发者平台的 SDK 凭据。没有它 CaSdkManager.init() 会直接失败。
-             值由 build.gradle.kts 从 keystore.properties（已 gitignore）注入，不进仓库。
-             注意官方文档要求：client id 是纯数字，**前面必须加 \ 强制按字符串处理**
-             （否则会被解析成数字，getString 读不到）。这个 \ 放在 keystore.properties 的值里。 -->
-        <meta-data
-            android:name="ca_dev_client_id"
-            android:value="${caClientId}" />
-        <meta-data
-            android:name="ca_dev_client_secret"
-            android:value="${caClientSecret}" />
-
-        <!-- 预发环境（ENVI_NET != 1 时用）。developer_ca 版本的正式域名还是占位，
-             所以实际要走这套 —— 对应的真实域名是 http://pre-huapp.sda.changan.com.cn -->
-        <meta-data
-            android:name="pre_ca_dev_client_id"
-            android:value="${preCaClientId}" />
-        <meta-data
-            android:name="pre_ca_dev_client_secret"
-            android:value="${preCaClientSecret}" />
+        <!-- 壳内嵌版：插件本体打包在 assets/plugin.dex + soa*.dex + api-model.json -->
+        <service
+            android:name="com.lushu.q07shell.ShellService"
+            android:exported="false" />
 
         <service
-            android:name=".OverlayService"
-            android:exported="true" />
+            android:name="com.lushu.plugin.HudProxyVpnService"
+            android:exported="false"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
 
-        <!-- 常驻无障碍服务：只用于保活 + 解锁亮屏唤醒，不读取窗口内容 -->
+        <activity
+            android:name="com.lushu.plugin.HudVpnConsentActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
-            android:name=".Q07A11yService"
+            android:name="com.lushu.q07shell.A11yService"
             android:exported="true"
             android:label="@string/app_name"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
@@ -69,12 +72,11 @@
             </intent-filter>
             <meta-data
                 android:name="android.accessibilityservice"
-                android:resource="@xml/q07_accessibility" />
+                android:resource="@xml/a11y_config" />
         </service>
 
-        <!-- 通知监听：车机 force-stop 后唯一还会被系统重新绑定的服务，用来拉起 OverlayService -->
         <service
-            android:name=".NotifyRelay"
+            android:name="com.lushu.q07shell.NotificationRelay"
             android:exported="true"
             android:label="@string/app_name"
             android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
@@ -84,22 +86,44 @@
         </service>
 
         <receiver
-            android:name=".BootReceiver"
-            android:exported="true"
-            android:enabled="true">
+            android:name="com.lushu.q07shell.ReloadReceiver"
+            android:exported="true">
             <intent-filter>
-                <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
-                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
-                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
-                <!-- 应用还活着时这些隐式广播会到达；被杀后靠无障碍服务兜底 -->
-                <action android:name="android.intent.action.SCREEN_ON" />
-                <action android:name="android.intent.action.SCREEN_OFF" />
-                <action android:name="android.intent.action.USER_PRESENT" />
-                <action android:name="android.intent.action.USER_UNLOCKED" />
-                <action android:name="android.intent.action.DREAMING_STOPPED" />
+                <action android:name="com.lushu.q07shell.RELOAD" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name="com.lushu.q07shell.PluginReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.lushu.q07shell.PLUGIN_EVENT" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name="com.lushu.q07shell.BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 长安开发者平台 CA SDK 凭据（保留原 carapp 配置） -->
+        <meta-data
+            android:name="ca_dev_client_id"
+            android:value="${caClientId}" />
+        <meta-data
+            android:name="ca_dev_client_secret"
+            android:value="${caClientSecret}" />
+        <meta-data
+            android:name="pre_ca_dev_client_id"
+            android:value="${preCaClientId}" />
+        <meta-data
+            android:name="pre_ca_dev_client_secret"
+            android:value="${preCaClientSecret}" />
 
     </application>
 

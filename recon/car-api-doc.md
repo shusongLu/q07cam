@@ -4,6 +4,15 @@
 URL 形如：
 `https://open.sda.changan.com.cn/docCenter?marketCode=car-api-8155&documentNodeId=<节点>&documentId=<文档>`
 
+> 完整抓取版（全部模块，单文件可切换）：`recon/changan-8155-car-api.html`
+> （51 篇，约 4 MB，双击打开即可；左侧模块树 + 右侧本页目录）。
+> 抓取源数据：`recon/changan-docs-all.json`；抓取/构建脚本在 `tools/`。
+>
+> 壳插件 v3.5-api 已把这些文档做成“接口”页：模块 → 服务 → 详细数据，
+> 可读 key 实时显示、控制方法可直接下发；只有停在详细页才取数。
+> 模型生成：`python tools/build-api-model.py` → `shellplugin/api-model.json`，
+> 细节见 `shellplugin/README.md`。
+
 > 这是**真车（8155 车机）的 API**，不是虚拟车。
 > 调用方式：`CaSdkManager.getInstance().xxx(...)` + `key = Vehicle.<模块>.<信号>.key()`
 > 获取/监听走「获取和监听方法说明」文档。
@@ -39,6 +48,27 @@ URL 形如：
 设置类接口（需权限，不走获取/监听）：
 `controlDrive(...)`：`SET_CAR_SPEED_LIMIT`、`RESET_MILEAGE`、
 `CONTROL_DRIVE_GEAR_LEVEL`、`CONTROL_ALL_GROUP_POWER` 等。
+
+> **2026-12-12 从开发者平台页面核对（行驶服务）**：
+> - `Vehicle.drive.totalCurrent` 同一 key 在两节里范围不同：
+>   “获取总电流”写 `0~1000 A`（无效 `-255`）；“获取电池总电流”写 `-1000~2276.7 A`。
+> - `Vehicle.drive.totalVoltage`：`0~3276.7 V`。
+> - `Vehicle.drive.frntMotPower` / `rearMotPower`：单位是 **W**（不是 kW）。
+> - `Vehicle.drive.disChargeAvailablePower` 是 `0~100 (%)` 的“放电可用电量”
+>   （剩余电量 − 放电 SOC 限值），**不是功率**。
+> - 文档里**没有**单独的“电池包放电功率”key；只能 `totalVoltage × totalCurrent / 1000`。
+> - 车端实测（发动机未启动、空调开）：`totalCurrent=0.0 A`、`totalVoltage=377.9 V`、
+>   `frntMotPower=-263 W`、`rearMotPower=0 W`、`engThmlInfo[7]=1000`。
+> - 发动机启动后：`totalCurrent=2.7~9.7 A`、`totalVoltage≈379~380 V`（≈1.0~3.7 kW），
+>   `frntMotPower≈-189 W`。正值为**充电**（增程器/发电机给电池充），放电侧仍未验证；
+>   壳插件的“电池包功率”按 V×I 显示，正=充电、负=放电（待实车确认）。
+> - `Vehicle.drive.batDisChargeMaxShortTime`：0~1023.5 kW（最大放电功率-短时），
+>   驻车实测 **169.5 kW**；`batDisChargeMaxLongTime` **158.0 kW**——是**上限**，不是实际功率。
+> - `Vehicle.drive.realTimeCurrent`：0~102.3 A；`realTimeVoltage`：0~16383 V；驻车都返回 0。
+> - `Vehicle.drive.frontMotSpeed/rearMotSpeed`：-20000~45535 rpm；驻车返回 **20000 / -20000**
+>   （默认/无效值，别当真实转速）。
+> - 壳插件已加二级页“行驶服务”：数据页点按钮进入，按 电池/电机/驱动/能量/发动机 分组显示
+>   上述 40+ 个 key，2 秒刷新；驻车/未充电时部分值是无默认/无效值。
 
 ---
 
@@ -93,6 +123,23 @@ Vehicle.energyRecycle.tripEnergyConsume
 
 > 注意：`ibsInfo` 是**12V 蓄电池**的智能传感器，不是动力电池。
 > 动力电池的电流/电压要看 `Vehicle.drive.totalCurrent` / `Vehicle.energyRecycle.outPutCurrent` / `dcAcOutPutU`。
+>
+> **2026-12-12 核对“能量电池服务”页面：这里没有电池包放电功率 key。**
+> - `reevVcuBatEgyFlwDisp`（电池能量流显示，REEV）：0 不充不放、1 Ready/放电、2 充电、
+>   3 后驱回收、4 后驱驱动、5 四驱回收、6 四驱驱动、7 前驱驱动、8 前驱回收——是**状态**，不是功率。
+> - `sysEnergyFlow`（系统能量流，EV）：0 四驱驱动 … 6 直流充电、7 交流充电、8 外接放电、9 静止——状态。
+> - `energyIndicate`（驾驶能量指示）：-100~100 **%**，不是 kW。
+> - `outPutCurrent`（DCAC 输出）：0~127 **A**，是 V2L 对外放电，不是电池包电流。
+> - `tenKmInstantUse/twFifKm.../fiftyKm.../hundredKm...`：kWh/100km，不是功率。
+> - `vehicleEgyCnsInfo`：float[]，文档只写“float数组”，没给下标含义。
+> - `batChargeStatus` / `batDisChargeStatus`：充电/放电**状态**，不是电流/功率。
+>
+> **2026-12-12 实测修正**：CA SDK 的 `Vehicle.drive.totalCurrent` 在车端
+> `DriveModel.getHmiTotalCurrent(raw)` 里按 `abs(raw * 0.1 - 1000)` 解码
+> （raw=10000 → 0.0 A），且是按 **HMI/充电侧** 的值缓存的；驻车开空调时仍 0.0 A
+> （`accOnOff=1`、`batteryHvMode=3`、`chargeRemainTime=-255`），`realTimeCurrent/Voltage`
+> 也 0.0。它不随空调/放电负载变化，不能当电池包放电电流用；空调/驱动电流需另找
+> （QNX 仪表 `event_module/meter_service` 或 BMS/CAN）。
 
 ---
 

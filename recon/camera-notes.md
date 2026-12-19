@@ -123,3 +123,53 @@ com.incall.apps.wisdomid
 | `tools/run-overlay.ps1` | 缺 `libffmpeg.so` 时自动补推 |
 
 摄像头窗口贴着文字面板下方：`(470, 745)`，`720×405`。
+
+---
+
+## 6. 2026-12-13 右侧预连“一帧后冻住”
+
+- 现象：右侧预连，打右转能显示，但画面很快停住；左侧按需起播正常。
+- `Q07Rtsp [camstat]`：frames 约 25/s，gaps/broken/inTimeout 都是 0 —— 流没断，是显示层问题。
+- 原因：预连的 player 一直 `render=false` 解码但**从未渲染过**；右转沿用这个 player，
+  `armReveal` 打开渲染后只画出第一帧，后续不再更新。左侧没有预连，首次显示会新建 player。
+- 修复：`OverlayService.resumeSide()` 只复用 `player.hasRendered()==true` 的播放器；
+  预连的（从未渲染）首次显示直接 `stop()` + 重建（和左侧一样），之后再次打灯再复用。
+- **2026-12-13 进一步**：预连会话还活着时 `stop()` 再重建，会和旧 RTSP 会话抢发送口，
+  实测右转 `信号->起播 11293ms`，看起来像“不出来”。最终**禁用预连**
+  （`setupPreconnect()` 不再 `ensureSide`，左右都按需起播），首次打灯新建会话，
+  之后复用已渲染的 player；右侧首次显示约 1s 量级。
+- **2026-12-13 再进一步（真正的不出来）**：禁用预连后，`updateCamera` 每 100ms 调
+  `startSide()`，而 `s.started=true` 原先是等 `p.start()`（RTSP 握手几百 ms）之后才设，
+  于是 100ms 内又进 `startSide()`，重复 `p.start()` / 重复 PLAY / 重复会话。
+  live log 里 17:47:17~18 可见每 ~100ms 一条 `start rtsp://.../rt`，开了几十个 session，
+  右侧永远等不到稳定流。
+  修复：`startSide()` 在**投递 camExec 之前**就 `s.started=true` 占位；
+  `surface==null` 或 `p.start` 抛异常时再置 false 让 surfaceCreated 重试。
+  这样每次打灯只起一个会话。最终：预连禁用 + started 先占位。
+- **2026-12-13 再修（真正的循环点）**：只给 `startSide` 加 started 仍然刷屏——因为
+  `updateCamera` 每 100ms 还会进 `resumeSide`，而 `resumeSide` 发现 player 存在、
+  `hasRendered()==false` 就每 100ms `stop()+startSide()`，live log 17:49 仍是每 100ms
+  一条 `start rtsp://.../rt`。修复：`CamSide` 增加 `startAt`/`restarting`；
+  `resumeSide` 在 `started && now-startAt < 5000` 或 `restarting` 时直接 return，
+  只在起播超过 5 秒仍没画面时才 stop+重建。现在：预连禁用 + startSide 占位 +
+  resumeSide 5 秒保护，每次打灯只起一个会话。
+
+## 7. 2026-12-19 新插件 CameraOverlay 的右转不出画面（预连 player 死掉后不重试）
+
+- 2 小时实车反馈：右转灯打了没有画面，左转灯有画面。
+- 设备日志显示启动时 `preconnect mask=2`（只预连右侧），右侧 `TextureView` 已成功 available，
+  但如果预连时 RTSP `start()` 失败/被相机服务拒绝，旧 `CameraOverlay` 会留下一个 `player != null`
+  但 `isPlaying()==false` 的死对象；`ensureSideStart()` 只在 `player == null` 时才 `startPlayer()`，
+  于是 `showUi(SIDE_RIGHT)` 永远停在 `pendingShow`（`renderedFrames==0`），
+  HUD 侧 `hasRenderedFrame(2)` 也永远为 false，`HudTestPush.compositeLoop` 永远不发送合成帧。
+  左侧若按需首次启动成功，就能正常显示，与实车现象一致。
+- 修复（新插件 `CameraOverlay`）：
+  - `Side` 增加 `lastStartAt/starting`，`startPlayer()` 串行化并在后台线程 `p.start()` 后检查
+    `p.isPlaying()`；失败/过期则清空 `player`，不再保留死对象；
+  - `ensureSideStart()` / `showUi()` 在按需显示时检测 `player==null || !isPlaying()` 或
+    `lastRecv() > 4s`，立即清 `renderedFrames` 并重新 `startPlayer(force=true)`；
+  - 增加 `healthTick`（1s 定时，只要任一侧窗口还在）：`player==null` 1.2s 后重试、停止 2s 后重启、
+    8s 无 RTP 包视为卡死重启；窗口 `removeWindow` 时停止；
+  - 这样即使开机时右侧预连失败，1~2s 内会自动重试，或右转按下时立刻重建，
+    `renderedFrames` 到位后窗口与 HUD composite 都能正常显示。
+

@@ -25,4 +25,5 @@ recon/recon-out/
 recon/apks-manual/
 recon/libs/
 *.apk
+!tools/nethelper/nethelper.apk
 *.dex
