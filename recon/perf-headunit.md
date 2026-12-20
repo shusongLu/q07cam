@@ -565,6 +565,84 @@ sdkservice / sdalauncher / sdamediaservice 等持久包会在下次开机后生�
 导航引擎、语音唤醒、SOA 信号桥、EVS/DMS、音频 HAL 等厂商功能本身，应用层无 root/无 OTA
 无法再砍；下一步要再快只能从厂商 OTA 或用户接受关掉某项功能（如语音助手省 ~0.44 核）。
 
+---
+
+## 2026-12-20 系统调度 / 内核深挖
+
+### 1. 内核与拓扑事实
+
+- 内核 `5.10.110-SE-SDK2P3-gbac1c33d980e-ab8`，`CONFIG_PREEMPT=y`、`HZ=250`、
+  `NO_HZ_IDLE`、`UCLAMP_TASK=y`、`CGROUP_SCHED` + `RT_GROUP_SCHED`、`PSI`、`SCHED_DEBUG`、
+  `SCHEDSTATS`；`/proc/config.gz` 可读。
+- CPU 6 核 = **4×Cortex-A76 @2.3GHz（cpu0-3，capacity 1024，大核）+ 2×Cortex-A55
+  @1.8GHz（cpu4-5，capacity 399，小核）**，`/proc/cpuinfo` 的 CPU part 0xd0b / 0xd05 可证。
+  init 在 boot 时把 6 个 policy 全部写 `scaling_governor=performance`；GPU `e5000000.gpu`
+  固定 `performance` + `min_freq=800MHz`；温度 23-26℃ 无降频；其余 devfreq（g2d/nano2d/
+  vpu/cisp/aipu）simple_ondemand。
+- **cpuset 布局（发现但不改）**：`foreground/top-app = 0-5`，`background/system-background
+  = 0-3`（即把后台/系统后台限制在了 4 个大核上，而非常规的“小核 0-3”）；`system-background`
+  里有 SurfaceFlinger(453)、composer(433)、g2d(447)、logd(276) 等，等于显示合成固定在
+  大核跑（对显示延迟有利）；缓存应用也在 `background` 0-3 上，会与大核任务竞争。
+  `/dev/cpuset/*/cpus` 为 root:root 644，shell/App 不可改写（SELinux Permissive 不绕 DAC）。
+- 调度器参数：`sched_latency_ns=10ms`、`min_granularity=2.25ms`、`wakeup_granularity=2ms`、
+  `migration_cost=0.5ms`、`nr_migrate=32`、`autogroup=1`、`rt_runtime_us=950000/1000000`；
+  `sched_features` 含 `UTIL_EST/UTIL_EST_FASTUP/WA_WEIGHT/WA_BIAS/NO_HRTICK/RT_PUSH_IPI`，
+  `uclamp min=0/max=1024`（未锁死）。`/proc/sys/kernel/*`、`/sys/kernel/debug/sched_features`
+  全是 root 可写 644，`dmesg -n 1` 返回 EPERM；`simpleperf` 也因无 CAP_SYS_PTRACE/CAP_PERFMON
+  被拒（`perf_event_paranoid=1` 也没用），无法采样内核 profile。
+- 内核控制台：`ttyS2` 是活动 console，`console_loglevel=7`；dmesg 实测仅 **~12 行/秒**
+  （`[ivi]`/`[deputy]` mailbox、`se-cif frame_cnt`、背光、adbd `udc-core` 重试），
+  115200 串口约 ~0.7KB/s，不是瓶颈，且 printk 不可写。
+
+### 2. 调度实测（/proc/<pid>/task/<tid>/sched 窗口差分，8s）
+
+关键线程运行队列等待（wakeup→上核平均等待）：
+
+| 线程 | 唤醒/秒 | 平均 wait | 窗口内 CPU | 备注 |
+|---|---|---|---|---|
+| navi `MxRenderMain` | 775 | 0.29 ms | ~18% | nice 0 |
+| navi `Map-Logical-0` | 193 | 0.66 ms | ~17% | nice 0 |
+| speech `recorder_thread` | 730 | 0.39 ms | ~52% | **nice -2（厂商设）** |
+| our `RenderThread` | 595 | 0.08 ms | ~13% | 后台 nice -4 / 前台可被提到 -10 |
+| sdk `HwBinder:1675_1` | 619 | 0.36 ms | ~16% | nice 0 |
+| sdk `HeapTaskDaemon` | 195 | 0.58 ms | ~16% | GC/堆任务 |
+| soabridge `recvMC` | 1230 | 0.21 ms | ~15% | nice 0 |
+| SurfaceFlinger `main` | 392 switches/s | 0 | ~11% | nice -8 |
+| composer `main` | 213 switches/s | 0 | ~19% | nice -3 |
+
+- 结论：**调度器本身没有明显不公平/优先级反转**，关键线程平均 runqueue 等待都在 1ms 内；
+  高 PSI（负载重时 avg10 30~65%、load 12~20）来自**总 CPU 需求超过 6 核**，而不是唤醒延迟。
+  重载时各核心 87~91% 忙，大量 involuntary preempt（per-slice 4~28ms）。
+- 优先级版图：audio reader RT FIFO（prio 1 / nice -19）、SF -8、composer/g2d -3~-8、
+  语音 `recorder_thread` nice -2、我们 RenderThread 后台 -4（前台 -10）、其余大进程 nice 0。
+  不可用 root 改厂商线程 nice/绑核。
+
+### 3. 本轮唯一可落地的系统级调度项：缓存应用冻结（下次重启生效）
+
+- 框架反编译（REA/JADX，`services.jar` → `com.android.server.am.CachedAppOptimizer`）：
+  `updateUseFreezer()` 读取 `Settings.Global["cached_apps_freezer"]`（`enabled` 即启用，
+  前提 `isFreezerSupported()` 读到 `/sys/fs/cgroup/freezer/cgroup.freeze` 为 0/1）；
+  **只在 `init()`（system_server 启动）时执行一次**，无 ContentObserver，所以必须重启生效。
+- 本机该文件内容 `0`（支持 freezer），原先 `use_freezer=false`、`cached_apps_freezer=null`。
+  已执行 `settings put global cached_apps_freezer enabled`（并删掉误设的
+  `device_config activity_manager use_freezer`）。**下次车机重启后** `dumpsys activity
+  settings | grep use_freezer` 应变为 `true`；会把 `cached=true` 的 ~10 个后台缓存进程冻结，
+  前台/可感知/前台服务进程不受影响（我方 `ShellService` 是 foreground service，不会被冻）。
+  回退：`settings put global cached_apps_freezer disabled` 后再重启。
+- 这是标准 Android 缓存冻结，不改任何应用功能；由于冻结只在 `cached` 状态生效，对导航/语音/
+  摄像头等前台功能无影响，只减少缓存应用被广播/定时任务唤醒时抢大核的概率。
+
+### 4. 无法落地的项（需 root/OTA）
+
+- 无法改 `NO_HRTICK`、HZ=250 tick、`sched_migration_cost_ns`、`sched_schedstats=1`；
+  无法启用 hrtick 降低 CFS 抢占粒度（4ms tick 粒度在重载时给小核/大核调度增加抖动）；
+  无法把 `background` cpuset 从大核 0-3 改到小核 4-5（vendor init 配错/沿用默认）；
+  无法给 `recorder_thread` 降级或给我们的隐藏预连 RenderThread 单独降 nice（降到 0 后不可
+  再恢复到 -4，故未做，避免打灯摄像头画面在重载时失去显示优先级）。
+- 内核 console 日志、audio HAL 轮询、EVS/DMS、语音唤醒引擎等仍属厂商层；应用层调度/内核
+  能碰的都到边界了。真要再提升只能靠厂商 OTA（修 cpuset/调度参数/navi fdsan 崩溃）或
+  用户接受关闭某项功能。
+
 ### 5. 原则与建议
 
 1. **用户 2026-12-20 明确：只做不影响现有功能点的优化**。语音助手**不长期停用**
