@@ -92,7 +92,7 @@ public final class MainActivity extends Activity {
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("手机开热点 → 车机连上热点 → 点一下安装，无需电脑");
+        sub.setText("v1.1 · 内置 carapp v3.12 · 手机开热点 → 车机连上热点 → 点一下安装，无需电脑");
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         sub.setTextColor(Color.rgb(107, 114, 128));
         sub.setPadding(0, dp(4), 0, dp(14));
@@ -332,6 +332,9 @@ public final class MainActivity extends Activity {
             if (!out.contains("Success")) {
                 throw new Exception("安装失败: " + out);
             }
+            String ver = client.exec("dumpsys package " + CARAPP_PKG
+                    + " | grep -E 'versionName|versionCode|lastUpdateTime' | head -3", 15000).trim();
+            if (!ver.isEmpty()) appendLog("车机已装版本: " + ver.replace('\n', ' '));
             setProgress(82, "正在授予权限（悬浮窗 / WRITE_SECURE_SETTINGS）…");
             try {
                 long nhTotal = -1;
