@@ -71,12 +71,17 @@ public class Q07RtspPlayer {
      * 所以"不渲染"才是省资源的关键；显示时切成 true，下一帧（~33ms）就出画。
      */
     private volatile boolean renderOutput = true;
+    /** 隐藏预连时的保活抽帧：每 N 个解码帧只画 1 帧到 Surface（默认 0=不抽帧）。 */
+    private volatile int hiddenPreviewEvery = 0;
+    private int outputSeq;
 
     /** 当前解码器实例有没有真正把画面画到 Surface 上（用于"有画面了再显形"）。 */
     private volatile boolean rendered = false;
     private volatile Runnable onFirstFrame;
 
     public void setRender(boolean r) { renderOutput = r; }
+
+    public void setHiddenPreviewEvery(int n) { hiddenPreviewEvery = n; }
 
     /** 第一帧真的画出来时回调一次。注意：在 RTP 线程上调用，回调里要自己切线程。 */
     public void setOnFirstFrame(Runnable r) { onFirstFrame = r; }
@@ -682,6 +687,10 @@ public class Q07RtspPlayer {
                 int idx = codec.dequeueOutputBuffer(info, 0);
                 if (idx < 0) return;
                 boolean drew = renderOutput;
+                if (!drew) {
+                    int every = hiddenPreviewEvery;
+                    if (every > 0 && (++outputSeq % every) == 0) drew = true;
+                }
                 codec.releaseOutputBuffer(idx, drew);
                 if (drew && !rendered) {
                     rendered = true;

@@ -60,7 +60,9 @@ public class CameraOverlay {
         volatile long renderedFrames;
         volatile long lastStartAt;
         volatile boolean starting;
-        boolean pendingShow;
+        volatile boolean pendingShow;
+        /** 正在给 HUD 推流/抓帧：即使窗口隐藏也需要把解码帧画到 TextureView 上。 */
+        volatile boolean captureActive;
         String mirror = "h";
 
         Side(int idx) { this.idx = idx; }
@@ -191,8 +193,8 @@ public class CameraOverlay {
             }
             @Override public void onSurfaceTextureUpdated(SurfaceTexture st) {
                 s.renderedFrames++;
-                // 未预连的一路（左补盲）：等 TextureView 真正收到第一帧画面更新后再显形，
-                // 否则打灯瞬间会先显示纯黑窗口几百毫秒再出画面。
+                // 未预连的一路（左补盲）/隐藏预连：等 TextureView 真正收到第一帧画面更新后再显形，
+                // 否则打灯瞬间会先显示纯黑窗口或旧画面。
                 if (s.pendingShow) {
                     s.pendingShow = false;
                     applyShown(s);
@@ -351,6 +353,7 @@ public class CameraOverlay {
         s.closeBtn = null;
         s.resizeBtn = null;
         s.lp = null;
+        s.captureActive = false;
     }
 
     private void startPlayer(final Side s) {
@@ -375,6 +378,12 @@ public class CameraOverlay {
                 if (!s.added || !s.surfaceReady || s.surface != surf) return;
                 Q07RtspPlayer p = new Q07RtspPlayer(ctx, urlOf(s.idx));
                 s.player = p;
+                // 隐藏预连不画帧：只解码/保活，省掉 TextureView 合成、RenderThread 和 HWC 刷新；
+                // 打灯/抓帧时再打开，下一帧（~33ms）就会出画。
+                p.setRender(needRender(s));
+                // 隐藏预连只保留约 2fps 抽帧（30/15）作为“已有画面”保活；
+                // 真正打灯显示/抓帧时再全速渲染并等一张新的全分辨率首帧。
+                p.setHiddenPreviewEvery(15);
                 p.start(surf);
                 if (!p.isPlaying() || s.player != p || s.surface != surf) {
                     Log.w(TAG, "camera start failed side=" + s.idx);
@@ -440,10 +449,22 @@ public class CameraOverlay {
 
     // ---------------------------------------------------------------- 显示 / 隐藏
 
+    private boolean needRender(Side s) {
+        return s.visible || s.pendingShow || s.captureActive;
+    }
+
+    private void syncRender(Side s) {
+        Q07RtspPlayer p = s.player;
+        if (p != null) {
+            try { p.setRender(needRender(s)); } catch (Throwable ignored) {}
+        }
+    }
+
     private void applyHidden(Side s) {
         if (s.lp == null || s.root == null) return;
         s.visible = false;
         s.pendingShow = false;
+        s.renderedFrames = 0;
         try {
             s.lp.width = HIDDEN_W;
             s.lp.height = HIDDEN_H;
@@ -456,6 +477,28 @@ public class CameraOverlay {
             if (s.added) wm.updateViewLayout(s.root, s.lp);
         } catch (Throwable t) {
             Log.e(TAG, "applyHidden side=" + s.idx, t);
+        }
+        syncRender(s);
+    }
+
+    /** 准备显示：先以全尺寸+极低 alpha 隐藏着等第一帧，保证显形时就是全分辨率画面。 */
+    private void prepareFullHidden(Side s) {
+        if (s.lp == null || s.root == null) return;
+        s.visible = false;
+        s.pendingShow = false;
+        s.renderedFrames = 0;
+        try {
+            s.lp.width = camW;
+            s.lp.height = camH;
+            s.lp.x = camX;
+            s.lp.y = camY;
+            s.lp.alpha = HIDDEN_ALPHA;
+            s.lp.flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            if (s.closeBtn != null) s.closeBtn.setVisibility(View.GONE);
+            if (s.resizeBtn != null) s.resizeBtn.setVisibility(View.GONE);
+            if (s.added) wm.updateViewLayout(s.root, s.lp);
+        } catch (Throwable t) {
+            Log.e(TAG, "prepareFullHidden side=" + s.idx, t);
         }
     }
 
@@ -479,6 +522,7 @@ public class CameraOverlay {
         } catch (Throwable t) {
             Log.e(TAG, "applyShown side=" + s.idx, t);
         }
+        syncRender(s);
     }
 
     private void ensureSideStart(Side s) {
@@ -526,13 +570,14 @@ public class CameraOverlay {
         if (s.player == null || !s.player.isPlaying()) {
             s.renderedFrames = 0;
         }
-        if (s.visible || s.renderedFrames > 0) {
-            // 已预连并真正渲染过帧的窗口（右侧）直接显示，不会黑屏
+        if (s.visible) {
             applyShown(s);
         } else {
-            // 第一次启动的摄像头（左侧未预连）：先保持隐藏，等 TextureView 收到第一帧画面再显示
-            applyHidden(s);
+            // 隐藏预连只做低频抽帧：先按全尺寸极低 alpha 隐藏，打开全速解码输出，
+            // 等 TextureView 收到一张新的全分辨率首帧再显形，保证不黑屏/不闪旧图。
+            prepareFullHidden(s);
             s.pendingShow = true;
+            syncRender(s);
             Log.i(TAG, "camera waiting first frame side=" + side);
         }
     }
@@ -543,6 +588,8 @@ public class CameraOverlay {
     }
 
     private void hideUi() {
+        left.captureActive = false;
+        right.captureActive = false;
         if (left.added) applyHidden(left);
         if (right.added) applyHidden(right);
     }
@@ -583,8 +630,10 @@ public class CameraOverlay {
         h.post(() -> {
             try {
                 Side s = side(sideIdx);
+                s.captureActive = true;
                 ensureSideStart(s);
                 if (!s.visible) applyHidden(s);
+                syncRender(s);
             } catch (Throwable t) {
                 Log.e(TAG, "warmCapture", t);
             }
@@ -595,9 +644,22 @@ public class CameraOverlay {
         h.post(() -> {
             try {
                 Side s = side(sideIdx);
+                s.captureActive = true;
                 if (s.root == null || !s.added) addWindow(s);
                 if (s.player == null && s.surfaceReady) startPlayer(s);
-                // 窗口已保持 camW×camH 且预连持续渲染，这里不需要再改布局
+                if (s.added && !s.visible && s.lp != null) {
+                    // 抓帧需要足够分辨率，临时放大隐藏窗口；captureRelease 再缩回 64×36
+                    int bw = Math.max(64, Math.min(1920, w));
+                    int bh = Math.max(64, Math.min(1200, hh));
+                    s.lp.width = bw;
+                    s.lp.height = bh;
+                    s.lp.x = camX;
+                    s.lp.y = camY;
+                    s.lp.alpha = HIDDEN_ALPHA;
+                    if (s.root != null) wm.updateViewLayout(s.root, s.lp);
+                    s.renderedFrames = 0;   // 等一张新分辨率下的帧再抓
+                }
+                syncRender(s);
                 Log.i(TAG, "captureBoost side=" + sideIdx + " " + w + "x" + hh);
             } catch (Throwable t) {
                 Log.e(TAG, "captureBoost", t);
@@ -605,10 +667,11 @@ public class CameraOverlay {
         });
     }
 
-    /** HUD 推画面结束：隐藏窗口恢复成 64×36 小尺寸。 */
+    /** HUD 推画面结束：隐藏窗口恢复成 64×36 小尺寸并停止绘制。 */
     public void captureRelease(final int sideIdx) {
         h.post(() -> {
             Side s = side(sideIdx);
+            s.captureActive = false;
             if ((preconnectMask & sideIdx) == 0) {
                 if (s.added) removeWindow(s);
                 Log.i(TAG, "captureRelease side=" + sideIdx + " released");
@@ -617,6 +680,8 @@ public class CameraOverlay {
             if (s.added && !s.visible) {
                 applyHidden(s);
                 Log.i(TAG, "captureRelease side=" + sideIdx);
+            } else {
+                syncRender(s);
             }
         });
     }

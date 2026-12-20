@@ -3226,9 +3226,9 @@ public class Q07Plugin implements Plugin {
             HudTestPush.stopToPassthrough();
         } else {
             HudTestPush.stop();
-            if (camera != null) {
-                try { camera.captureRelease(old); } catch (Throwable ignored) {}
-            }
+        }
+        if (camera != null) {
+            try { camera.captureRelease(old); } catch (Throwable ignored) {}
         }
         if (wasSuppressed) suppressNaviHud(false);
         if (updateStatus) {

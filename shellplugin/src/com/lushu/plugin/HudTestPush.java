@@ -541,23 +541,16 @@ final class HudTestPush {
         // 抓帧固定按 16:9（640×360）取相机原比例，避免按目标 W/H 拉伸画面
         final int capW = CAP_W, capH = CAP_H;
         ensureCapturePool();
-        // 预连窗口已经存在时直接拿 TextureView，省掉一次主线程往返和 10ms 延迟
-        TextureView tv = null;
-        try { tv = camera == null ? null : camera.textureOf(side); } catch (Throwable ignored) {}
-        if (tv != null) {
-            texture = tv;
-            main.post(this::captureTick);
-        } else {
-            main.post(() -> {
-                try {
-                    camera.captureBoost(side, capW, capH);
-                    texture = camera.textureOf(side);
-                } catch (Throwable t) {
-                    Log.w(TAG, "captureBoost: " + t);
-                }
-                main.postDelayed(this::captureTick, 10);
-            });
-        }
+        // 隐藏预连默认不画帧，抓帧前统一 captureBoost：打开解码绘制并按需要临时放大隐藏窗口
+        main.post(() -> {
+            try {
+                if (camera != null) camera.captureBoost(side, capW, capH);
+                texture = camera == null ? null : camera.textureOf(side);
+            } catch (Throwable t) {
+                Log.w(TAG, "captureBoost: " + t);
+            }
+            main.postDelayed(this::captureTick, 10);
+        });
         if (lane == null) {
             Thread et = new Thread(this::encodeLoop, "q07-hudtest-enc");
             encThread = et;
