@@ -433,3 +433,74 @@ soabridge HAL、g2d、EVS），AOT 只编译 Java/Kotlin 的 DEX，碰不到它�
 
 本机实测：语音助手、navi.service、evs.appservice、SoaBridgeTransit、dms 已重新加载；
 sdkservice / sdalauncher / sdamediaservice 等持久包会在下次开机后生效。
+
+---
+
+## 2026-12-20 导航"卡到重启"复盘与优化
+
+设备：`192.168.137.99:5555`，`se1000_car` / Android 11，6 核。
+
+### 1. 导航重启的直接原因：navi.service 原生崩溃（不是整机重启）
+
+- 整机 uptime 55 min（boot `09:19:29`），09:19 之后没有整机重启记录；dropbox 在
+  01:28 之后没有 `SYSTEM_BOOT`。当前导航进程 pid 15099 启动于 `09:44:40`
+  （崩溃后 10 s 被系统拉起），此前是 pid 7603。
+- dropbox `system_app_native_crash` / `SYSTEM_TOMBSTONE`（09:44:30）：
+  - 进程 `com.incall.apps.navi.service` pid 7603，线程 `MxRenderMain`，signal 6 (SIGABRT)
+  - `Abort message: 'fdsan: attempted to close file descriptor 112, expected to be
+    unowned, actually owned by unique_fd ...'`
+  - 栈：`Parcel::closeFileDescriptors` ← `BpGraphicBufferProducer::dequeueBuffer`
+    ← `Surface::dequeueBuffer` ← `libGLES_mali.so` ← `libMXNavi.so`
+    `rfw::CNreWindow::doRenderImpl` ← `NreTimer`（高德地图渲染线程）。
+- 结论：高德地图引擎在 Mali GL 出队图形缓冲时触发 Android 11 fdsan 严格检查
+  （Binder Parcel 里的 fd 被重复关闭），SIGABRT 后导航服务自动重启——用户感知就是
+  "导航卡一下然后重启/路线没了"。这是厂商 `libMXNavi.so`/系统 Binder 的缺陷，
+  应用层无 root 不能修；证据已留档，可向 4S/OTA 反馈。
+  CPU 饱和不是这次崩溃的直接触发点，但会放大卡顿、延长恢复。
+  另注意当前 navi 是服务自动拉起，重启后导航路线被清空属正常副作用。
+
+### 2. 负载现场（10:00 左右）
+
+| 状态 | 忙核（/6） | PSI cpu some avg10/60/300 | load |
+|---|---|---|---|
+| 能量中心 HomeActivity 前台 | 5.55 核（92%） | 36.1 / 38.1 / 49.7 | 14.97 / 19.46 / 24.00 |
+| 按 HOME 回桌面后 | 2.29 核（38%） | 14.2 / 14.9 / 27.1 | 7.03 / 10.50 / 17.29 |
+
+- 能量中心前台每 ~200 ms 刷新 `vehicle.drive.totalCurrent` 全屏重绘；页面频繁变化还
+  触发语音助手 `SksAccessService` 反复遍历无障碍 UI 树并打巨量日志。
+- 常驻大头（单核 %，桌面时）：navi.service 27.5、soabridge 27.5、our app 6~11、
+  sdkservice 13.7、g2d/composer/SF ~10、caevsserver/audio/codec ~10、speechassistant 25.9~40.7。
+- 日志量：能量页+导航时约 3400 行/秒；压掉后约 818 行/秒。
+
+### 3. 语音助手 A/B（导航前台，2026-12-20）
+
+| 组 | 忙核 | PSI avg10 | 备注 |
+|---|---|---|---|
+| `pm disable-user --user 0 com.incall.apps.speechassistant` | 2.44 | 15.5 | 省约 **0.44 核** |
+| `pm enable` 恢复后 | 2.88 | 29.2 | speechassistant 40.7%，`recorder_thread` 仍占 62% 单核 |
+
+- 与 11-29 结论一致：省 0.4~0.6 核，但**不增加地图 fps**（引擎忙等自旋封顶）。
+- 当前已恢复开启（`pm list packages -d` 无 speechassistant）。
+- 代价：失去"你好小安"、语音控车；可随时 `pm enable` + 拉起服务恢复。
+  **长期停用需用户明确同意。**
+
+### 4. 本次实际落地的优化
+
+| 项 | 做法 | 效果 | 持久性/可逆 |
+|---|---|---|---|
+| 我方隐藏预连窗口 | `CameraOverlay.HIDDEN_W/H` 由 1642×923 全屏改为 **640×360**；`captureRelease` 时不在预连 mask 的侧直接移除窗口 | 我方进程单核占用由旧版 ~27% 降到 **6~11%**；`dumpsys window` 确认 `(918,0)(640x360) alpha=0.004`，打灯合成左右转首帧正常（右转 ~0.2 s，左转按需预热 ~1.4 s） | 已提交代码，随 APK 安装 |
+| 我方 SoaBridge 日志 | `setprop log.tag.SoaBridgeAPI S` | 我方日志 492→95 行/2 s，稳定后约 1 行/3 s | 重启后失效（非持久） |
+| 导航/BC 日志 | `setprop log.tag.Navigation/BC/SYS/MXNavi S` | 总日志量约 3400→818 行/秒（`SoaBridgeAPI` 之外的最大削减） | 重启后失效 |
+| 崩溃循环诊断服务 | `setprop ctl.stop edcdiagnoseserver`（原本每 5 s 崩溃重启） | 消除重启循环 | 非持久，`ctl.start` 恢复 |
+| 采集/日志服务 | `setprop ctl.stop logcollector; setprop ctl.stop data-collect-center` | 空闲忙核 2.29→2.34（噪声内，无显著 CPU 收益），仅减少日志/诊断采集 | 非持久，`ctl.start` 恢复 |
+| 动画缩放 | `settings put global window_animation_scale 0.5`、`transition_animation_scale 0.5`、`animator_duration_scale 0.5` | 过渡帧减半，手感更跟手（无 CPU 数值收益） | 持久；设回 1.0 可逆 |
+| 空闲 HUD 透传桥接 | 设计上打灯结束后保持 `MODE_PASSTHROUGH` VPN（防 cmd=0 闪烁）；测试后当前存在一个 passthrough VPN | 无操作时开销很小；force-stop 我方 App 后 ShellService 会拉回并清掉 VPN | 运行态 |
+
+### 5. 建议/待定
+
+1. **语音助手是否长期停用**：省 ~0.44 核（值得做，若不用语音），需用户确认。
+2. 能量中心页面别在行车导航时长期前台（它是独立应用，按 HOME 即回桌面/导航）。
+3. 我方 App 预连目前仅右侧（`dumpsys` 只有一个 overlay 窗口），左转按需预热 ~1.4 s；
+   如想左右都秒开，可改设置 `preconnect=both`，代价约多一路 640×360 预连（~0.05 核）。
+4. 应用层能做的系统级优化已到边界：导航 fps 封顶/高德 native、语音录音线程、
+   audio HAL 空转、EVS/DMS 等属厂商功能；要根治 navi fdsan 崩溃需厂商 OTA。

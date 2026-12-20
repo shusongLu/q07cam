@@ -40,7 +40,7 @@ public class CameraOverlay {
     private static final String URL_RIGHT = "rtsp://172.16.6.26:8888/rt";
 
     private static final float HIDDEN_ALPHA = 0.004f;
-    private static final int HIDDEN_W = 64, HIDDEN_H = 36;
+    private static final int HIDDEN_W = 640, HIDDEN_H = 360;
     private static final int MIN_W = 480, MAX_W = 2400;
 
     /** carapp 的默认布局。 */
@@ -76,6 +76,7 @@ public class CameraOverlay {
     private final Side right = new Side(SIDE_RIGHT);
 
     private int camW, camH, camX, camY;
+    private volatile int preconnectMask = SIDE_RIGHT;
     private volatile boolean dismissed;
     private boolean healthScheduled;
 
@@ -306,7 +307,7 @@ public class CameraOverlay {
             // 隐藏窗口直接保持显示尺寸 camW×camH（alpha 极低），
             // 打灯 show/hide 只切 alpha，不再 resize SurfaceTexture，避免首帧重新等待
             s.lp = new WindowManager.LayoutParams(
-                    camW, camH,
+                    HIDDEN_W, HIDDEN_H,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                             | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
@@ -444,8 +445,8 @@ public class CameraOverlay {
         s.visible = false;
         s.pendingShow = false;
         try {
-            s.lp.width = camW;
-            s.lp.height = camH;
+            s.lp.width = HIDDEN_W;
+            s.lp.height = HIDDEN_H;
             s.lp.x = camX;
             s.lp.y = camY;
             s.lp.alpha = HIDDEN_ALPHA;
@@ -499,6 +500,7 @@ public class CameraOverlay {
 
     /** 预连 mask：SIDE_LEFT|SIDE_RIGHT。任何线程可调用。 */
     public void preconnect(final int mask) {
+        preconnectMask = mask;
         h.post(() -> {
             if ((mask & SIDE_LEFT) != 0) ensureSideStart(left); else if (left.added) removeWindow(left);
             if ((mask & SIDE_RIGHT) != 0) ensureSideStart(right); else if (right.added) removeWindow(right);
@@ -607,6 +609,11 @@ public class CameraOverlay {
     public void captureRelease(final int sideIdx) {
         h.post(() -> {
             Side s = side(sideIdx);
+            if ((preconnectMask & sideIdx) == 0) {
+                if (s.added) removeWindow(s);
+                Log.i(TAG, "captureRelease side=" + sideIdx + " released");
+                return;
+            }
             if (s.added && !s.visible) {
                 applyHidden(s);
                 Log.i(TAG, "captureRelease side=" + sideIdx);
