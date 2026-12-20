@@ -492,6 +492,7 @@ public class Q07Plugin implements Plugin {
         loadApiModel();
         buildUi(container);
         applyPerfTuningOnce();
+        applyDiagServiceSetting(sp.getBoolean("perf_stop_diag", true));
 
         // 调试：模拟打灯 / 模拟转向灯状态（后台线程调用，和真实路径一致）
         try {
@@ -3821,6 +3822,21 @@ public class Q07Plugin implements Plugin {
         note(boot, "应用已注册开机广播并会拉起常驻服务；这里控制开机后是否自动预连摄像头。");
         page.addView(boot);
 
+        // 系统减负（诊断类服务开关）
+        LinearLayout perf = card("系统减负");
+        Switch swDiag = new Switch(ctx);
+        styleSwitch(swDiag, "停用诊断类服务（edcdiagnoseserver / logcollector / data-collect-center）");
+        swDiag.setChecked(sp.getBoolean("perf_stop_diag", true));
+        swDiag.setOnCheckedChangeListener((b, checked) -> {
+            sp.edit().putBoolean("perf_stop_diag", checked).apply();
+            applyDiagServiceSetting(checked);
+            toast(checked ? "已停用诊断类服务" : "已恢复诊断类服务");
+        });
+        perf.addView(swDiag);
+        note(perf, "只停纯日志/诊断采集服务，不影响导航、语音、摄像头、HUD 等任何功能；"
+                + "关闭开关即恢复原厂状态，开机后自动按开关状态应用。");
+        page.addView(perf);
+
         // 调试（无线 ADB）
         LinearLayout dbg = card("调试（无线 ADB）");
         note(dbg, "临时开启/关闭车机的无线 ADB（连不上电脑时很实用）。\n"
@@ -4005,9 +4021,8 @@ public class Q07Plugin implements Plugin {
     }
 
     /**
-     * 开机/进程重建后自动重放零功能损失的系统减负项（log.tag 属性和 ctl.stop 都不持久）：
-     * - 压掉厂商 Info/Debug 级刷屏日志（不改任何功能，只影响 logcat 输出）；
-     * - 停掉本就 5 秒崩溃重启一次的 edcdiagnoseserver，以及纯采集的 logcollector/data-collect-center。
+     * 开机/进程重建后自动重放零功能损失的日志减负项（log.tag 不持久）：
+     * 压掉厂商 Info/Debug 级刷屏日志，不改任何功能，只影响 logcat 输出。
      * 直接写系统属性（本机 SELinux=Permissive）；失败不影响任何功能。
      */
     private static volatile boolean perfTuneStarted;
@@ -4042,18 +4057,31 @@ public class Q07Plugin implements Plugin {
                     } catch (Throwable ignored) {
                     }
                 }
-                for (String svc : new String[]{
-                        "edcdiagnoseserver", "logcollector", "data-collect-center"}) {
-                    try {
-                        sysPropSet("ctl.stop", svc);
-                    } catch (Throwable ignored) {
-                    }
-                }
                 Log.i(TAG, "perf tuning reapplied " + ok + "/" + kv.length);
             } catch (Throwable e) {
                 Log.w(TAG, "perf tuning failed: " + e);
             }
         }, "q07-perf-tune");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private static final String[] DIAG_SERVICES = {
+            "edcdiagnoseserver", "logcollector", "data-collect-center"
+    };
+
+    /** 按设置里的开关停用/恢复诊断类服务。任何线程可调用。 */
+    private void applyDiagServiceSetting(final boolean stop) {
+        Thread t = new Thread(() -> {
+            String key = stop ? "ctl.stop" : "ctl.start";
+            for (String svc : DIAG_SERVICES) {
+                try {
+                    sysPropSet(key, svc);
+                } catch (Throwable ignored) {
+                }
+            }
+            Log.i(TAG, "diag services " + (stop ? "stop" : "start"));
+        }, "q07-diag-toggle");
         t.setDaemon(true);
         t.start();
     }

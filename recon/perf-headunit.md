@@ -491,8 +491,8 @@ sdkservice / sdalauncher / sdamediaservice 等持久包会在下次开机后生�
 | 我方隐藏预连窗口 | `CameraOverlay.HIDDEN_W/H` 由 1642×923 全屏改为 **640×360**；`captureRelease` 时不在预连 mask 的侧直接移除窗口 | 我方进程单核占用由旧版 ~27% 降到 **6~11%**；`dumpsys window` 确认 `(918,0)(640x360) alpha=0.004`，打灯合成左右转首帧正常（右转 ~0.2 s，左转按需预热 ~1.4 s） | 已提交代码，随 APK 安装 |
 | 我方 SoaBridge 日志 | `log.tag.SoaBridgeAPI=S` | 我方日志 492→95 行/2 s，稳定后约 1 行/3 s | 由插件启动时自动重放 |
 | 导航/BC/厂商日志 | `log.tag.Navigation/BC/SYS/MXNavi=S`，`automotive.soa@1.0-utils-impl` / `soabridge@1.0-service` / `newImssdklibrary` / `CaEvs` / `AdasServiceEHR-D20251121` / `SoaBridge_Basc_*` = `W` | 总日志量约 3400→390~800 行/秒；logd CPU 从高峰 36% 降到 **1.1% 单核** | 由插件启动时自动重放 |
-| 崩溃循环诊断服务 | `ctl.stop edcdiagnoseserver`（原本每 5 s 崩溃重启） | 消除重启循环 | 由插件启动时自动重放，`ctl.start` 恢复 |
-| 采集/日志服务 | `ctl.stop logcollector; ctl.stop data-collect-center` | 空闲忙核 2.29→2.34（噪声内，无显著 CPU 收益），仅减少日志/诊断采集 | 由插件启动时自动重放，`ctl.start` 恢复 |
+| 崩溃循环诊断服务 | `ctl.stop edcdiagnoseserver`（原本每 5 s 崩溃重启） | 消除重启循环 | 设置页「系统减负」开关控制，默认开；关掉即 `ctl.start` 恢复 |
+| 采集/日志服务 | `ctl.stop logcollector; ctl.stop data-collect-center` | 空闲忙核 2.29→2.34（噪声内，无显著 CPU 收益），仅减少日志/诊断采集 | 同上，设置页「系统减负」开关控制 |
 | 动画缩放 | `settings put global window_animation_scale 0.5`、`transition_animation_scale 0.5`、`animator_duration_scale 0.5` | 过渡帧减半，手感更跟手（无 CPU 数值收益） | 持久；设回 1.0 可逆 |
 | 空闲 HUD 透传桥接 | 设计上打灯结束后保持 `MODE_PASSTHROUGH` VPN（防 cmd=0 闪烁）；测试后当前存在一个 passthrough VPN | 无操作时开销很小；force-stop 我方 App 后 ShellService 会拉回并清掉 VPN | 运行态 |
 
@@ -503,6 +503,12 @@ sdkservice / sdalauncher / sdamediaservice 等持久包会在下次开机后生�
 复位成 V 的属性恢复为 S/W，`logcollector` 从 running 再次变 stopped。
 注意不要为此调用 `host.shell()`/本地 ADB：本机 App 的 ADB 密钥未授权时会触发新密钥生成和
 连接重试（实测产生 `adb key generated` 与 30 次主机探测），与减负目的相反。
+
+**诊断服务开关（2026-12-20 用户要求）**：设置页新增「系统减负」卡片，Switch 默认开，
+保存在 `q07plugin` SharedPreferences 的 `perf_stop_diag`。开=后台 `ctl.stop` 三个诊断服务；
+关=后台 `ctl.start` 恢复原厂状态（`edcdiagnoseserver` 会恢复每 5 s 崩溃重启的原始行为）；
+每次插件启动按该开关状态自动应用。实测关：`logcollector/data-collect-center=running`、
+`edcdiagnoseserver=restarting`；再开：三个均 `stopped`。
 
 ### 5. 原则与建议
 
