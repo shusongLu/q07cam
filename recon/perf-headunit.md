@@ -489,18 +489,27 @@ sdkservice / sdalauncher / sdamediaservice 等持久包会在下次开机后生�
 | 项 | 做法 | 效果 | 持久性/可逆 |
 |---|---|---|---|
 | 我方隐藏预连窗口 | `CameraOverlay.HIDDEN_W/H` 由 1642×923 全屏改为 **640×360**；`captureRelease` 时不在预连 mask 的侧直接移除窗口 | 我方进程单核占用由旧版 ~27% 降到 **6~11%**；`dumpsys window` 确认 `(918,0)(640x360) alpha=0.004`，打灯合成左右转首帧正常（右转 ~0.2 s，左转按需预热 ~1.4 s） | 已提交代码，随 APK 安装 |
-| 我方 SoaBridge 日志 | `setprop log.tag.SoaBridgeAPI S` | 我方日志 492→95 行/2 s，稳定后约 1 行/3 s | 重启后失效（非持久） |
-| 导航/BC 日志 | `setprop log.tag.Navigation/BC/SYS/MXNavi S` | 总日志量约 3400→818 行/秒（`SoaBridgeAPI` 之外的最大削减） | 重启后失效 |
-| 崩溃循环诊断服务 | `setprop ctl.stop edcdiagnoseserver`（原本每 5 s 崩溃重启） | 消除重启循环 | 非持久，`ctl.start` 恢复 |
-| 采集/日志服务 | `setprop ctl.stop logcollector; setprop ctl.stop data-collect-center` | 空闲忙核 2.29→2.34（噪声内，无显著 CPU 收益），仅减少日志/诊断采集 | 非持久，`ctl.start` 恢复 |
+| 我方 SoaBridge 日志 | `log.tag.SoaBridgeAPI=S` | 我方日志 492→95 行/2 s，稳定后约 1 行/3 s | 由插件启动时自动重放 |
+| 导航/BC/厂商日志 | `log.tag.Navigation/BC/SYS/MXNavi=S`，`automotive.soa@1.0-utils-impl` / `soabridge@1.0-service` / `newImssdklibrary` / `CaEvs` / `AdasServiceEHR-D20251121` / `SoaBridge_Basc_*` = `W` | 总日志量约 3400→390~800 行/秒；logd CPU 从高峰 36% 降到 **1.1% 单核** | 由插件启动时自动重放 |
+| 崩溃循环诊断服务 | `ctl.stop edcdiagnoseserver`（原本每 5 s 崩溃重启） | 消除重启循环 | 由插件启动时自动重放，`ctl.start` 恢复 |
+| 采集/日志服务 | `ctl.stop logcollector; ctl.stop data-collect-center` | 空闲忙核 2.29→2.34（噪声内，无显著 CPU 收益），仅减少日志/诊断采集 | 由插件启动时自动重放，`ctl.start` 恢复 |
 | 动画缩放 | `settings put global window_animation_scale 0.5`、`transition_animation_scale 0.5`、`animator_duration_scale 0.5` | 过渡帧减半，手感更跟手（无 CPU 数值收益） | 持久；设回 1.0 可逆 |
 | 空闲 HUD 透传桥接 | 设计上打灯结束后保持 `MODE_PASSTHROUGH` VPN（防 cmd=0 闪烁）；测试后当前存在一个 passthrough VPN | 无操作时开销很小；force-stop 我方 App 后 ShellService 会拉回并清掉 VPN | 运行态 |
 
-### 5. 建议/待定
+**自动化持久化（2026-12-20 实测）**：本机 `getenforce` = **Permissive**，App 进程可直接用
+`SystemProperties.set` 写 `log.tag.*` 与 `ctl.stop`。`Q07Plugin.onCreate()` 里新增
+`applyPerfTuningOnce()`（后台线程 `q07-perf-tune`），每次进程启动/开机自启时重放上述
+15 个 log.tag 与 3 个 `ctl.stop`；实测重装后 `perf tuning reapplied 15/15`，
+复位成 V 的属性恢复为 S/W，`logcollector` 从 running 再次变 stopped。
+注意不要为此调用 `host.shell()`/本地 ADB：本机 App 的 ADB 密钥未授权时会触发新密钥生成和
+连接重试（实测产生 `adb key generated` 与 30 次主机探测），与减负目的相反。
 
-1. **语音助手是否长期停用**：省 ~0.44 核（值得做，若不用语音），需用户确认。
-2. 能量中心页面别在行车导航时长期前台（它是独立应用，按 HOME 即回桌面/导航）。
+### 5. 原则与建议
+
+1. **用户 2026-12-20 明确：只做不影响现有功能点的优化**。语音助手**不长期停用**
+   （保持 enabled，语音唤醒/控车照常）；不关导航/DMS/EVS 等功能项。
+2. 能量中心页面别在行车导航时长期前台（按 HOME 即回桌面/导航，忙核 5.55→2.29）。
 3. 我方 App 预连目前仅右侧（`dumpsys` 只有一个 overlay 窗口），左转按需预热 ~1.4 s；
    如想左右都秒开，可改设置 `preconnect=both`，代价约多一路 640×360 预连（~0.05 核）。
-4. 应用层能做的系统级优化已到边界：导航 fps 封顶/高德 native、语音录音线程、
+4. 应用层能做的零功能损失优化已到边界：导航 fps 封顶/高德 native、语音录音线程、
    audio HAL 空转、EVS/DMS 等属厂商功能；要根治 navi fdsan 崩溃需厂商 OTA。

@@ -491,6 +491,7 @@ public class Q07Plugin implements Plugin {
 
         loadApiModel();
         buildUi(container);
+        applyPerfTuningOnce();
 
         // 调试：模拟打灯 / 模拟转向灯状态（后台线程调用，和真实路径一致）
         try {
@@ -4001,6 +4002,60 @@ public class Q07Plugin implements Plugin {
     private void sysPropSet(String k, String v) throws Exception {
         Class<?> spc = Class.forName("android.os.SystemProperties");
         spc.getMethod("set", String.class, String.class).invoke(null, k, v);
+    }
+
+    /**
+     * 开机/进程重建后自动重放零功能损失的系统减负项（log.tag 属性和 ctl.stop 都不持久）：
+     * - 压掉厂商 Info/Debug 级刷屏日志（不改任何功能，只影响 logcat 输出）；
+     * - 停掉本就 5 秒崩溃重启一次的 edcdiagnoseserver，以及纯采集的 logcollector/data-collect-center。
+     * 直接写系统属性（本机 SELinux=Permissive）；失败不影响任何功能。
+     */
+    private static volatile boolean perfTuneStarted;
+
+    private void applyPerfTuningOnce() {
+        if (perfTuneStarted) return;
+        perfTuneStarted = true;
+        Thread t = new Thread(() -> {
+            try {
+                String[][] kv = {
+                        {"log.tag.SoaBridgeAPI", "S"},
+                        {"log.tag.Navigation", "S"},
+                        {"log.tag.BC", "S"},
+                        {"log.tag.SYS", "S"},
+                        {"log.tag.MXNavi", "S"},
+                        {"log.tag.automotive.soa@1.0-utils-impl", "W"},
+                        {"log.tag.android.hardware.automotive.soabridge@1.0-service", "W"},
+                        {"log.tag.newImssdklibrary", "W"},
+                        {"log.tag.CaEvs", "W"},
+                        {"log.tag.AdasServiceEHR-D20251121", "W"},
+                        {"log.tag.SoaBridge_Basc_APAAddlObj_Client", "W"},
+                        {"log.tag.SoaBridge_Basc_HZPParkInteract_Client", "W"},
+                        {"log.tag.SoaBridge_Basc_HZPMpgInteract_Client", "W"},
+                        {"log.tag.SoaBridge_Basc_HZPMapMng_Client", "W"},
+                        {"log.tag.SoaBridge_Basc_HZPRenderRS_Client", "W"},
+                };
+                int ok = 0;
+                for (String[] p : kv) {
+                    try {
+                        sysPropSet(p[0], p[1]);
+                        ok++;
+                    } catch (Throwable ignored) {
+                    }
+                }
+                for (String svc : new String[]{
+                        "edcdiagnoseserver", "logcollector", "data-collect-center"}) {
+                    try {
+                        sysPropSet("ctl.stop", svc);
+                    } catch (Throwable ignored) {
+                    }
+                }
+                Log.i(TAG, "perf tuning reapplied " + ok + "/" + kv.length);
+            } catch (Throwable e) {
+                Log.w(TAG, "perf tuning failed: " + e);
+            }
+        }, "q07-perf-tune");
+        t.setDaemon(true);
+        t.start();
     }
 
     private String localIp() {
