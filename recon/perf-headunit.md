@@ -510,6 +510,61 @@ sdkservice / sdalauncher / sdamediaservice 等持久包会在下次开机后生�
 每次插件启动按该开关状态自动应用。实测关：`logcollector/data-collect-center=running`、
 `edcdiagnoseserver=restarting`；再开：三个均 `stopped`。
 
+---
+
+## 2026-12-20 深度减负第二轮（ADB + REA 静态/动态）
+
+### 1. 本次落地（均不影响功能，实车右转已验证）
+
+| 项 | 做法 | 实测/收益 |
+|---|---|---|
+| 隐藏预连窗口 640→**64×36** | `CameraOverlay.HIDDEN_W/H` 回到原设计的 64×36（alpha 0.004）；显示/抓帧时仍临时放大到 1642×923 / 640×360，`captureRelease` 回 64×36 | `dumpsys window` 确认 `(918,0)(64x36)`；我方线程 RenderThread 4.2→3.0%、JNISurfaceTexture 2.3→1.8%、mali 1.0→0.7%；`dumpsys SurfaceFlinger` 内部屏 5 层中该层走 **DEVICE (HWC)** 合成，不占 GPU/client；模拟右转 90 ms 出首帧、左转按需预热约 0.4 s；**实车右转（10:42 日志）** `camera shown`→`Lane SR first frame`→`HUD first composite frame sent` 正常 |
+| 我方 UI 隐藏时停轮询/渲染 | `loop()` 仅在 `uiVisible || panel.isShown() || panel.isAuxShown() || presentation.isShowing()` 时做 SOA `poll()` / CA `caRead()` / `ui.post(render)`；背光闭锁检测和 `turnLoop`（25 Hz 转向灯）保持不变 | 空闲（桌面、无面板）时不再每 500 ms 读 10 个 SOA 信号 + 格式化/刷新几十个 TextView；我方进程空闲 ~13.1~13.5% 单核（相机预连占大头：rtp 2.2~2.8、Render 3.0~3.6、JNI 1.8~2.1、mali 0.8、codec 0.6），旧版 ~27% |
+| 日志再压一档 | 新增/改 S：`DataCollectProxy`、`AdasServiceEHR-D20251121`、`SoaBridge_Basc_*_Client`（APA/HZPPark/HZPMpg/HZPMapMng/HZPRenderRS/VehSpd）；仍由插件启动自动重放 | 实测 4 s 日志 1098→847 行；随后顶部 E/W 刷屏（Basc 两路各 2 行×112/6s、DataCollect 112/6s、Adas 63/6s）被压掉；logd 约 1.1% 单核 |
+| 动画缩放 | 已设 0.5/0.5/0.5 | 保持 |
+
+### 2. 深层排查结论（为什么剩下的 CPU 动不了）
+
+- **NaviService（REA 静态）**：`com.autonavi.gbl.map.model.RenderFpsConstants` 常量被编译进
+  DEX：`NORMAL=15`、`NAVI=10`、`ANIMATION=30`、`ANIMATION_WATERWAVE=20`、`GESTURE_ACTION=40`；
+  `MapPerformanceCost` = HIGH(1)/LOW(-1)；NaviHMI `PerformanceModeKt` 的 HIGH/LOW 只在
+  `hmi.debug.constant` 调试包。没有可安全改的运行时帧率/间歇渲染开关——地图 10~15 fps
+  是引擎上限，`MxRenderMain` 忙等自旋（10% 单核）是其 native 架构。
+- **soabridge HAL（27% 单核）**：线程剖析 `recvMC 7.6%`、`soa_runInternal 3.8%`、
+  `cm_thread1/3 2.4/2.1%`、4×`soa_pool ~7%`、`recvUC 1.7%`，是 DDS/SOA 车辆信号桥本身。
+  `persist.soabridgenative.logprint` 1→0 A/B：CPU 27.2→27.2%，日志无变化；剩余属性
+  `persist.soabridgenative.filter=2`、`persist.soabridgeservice.logger=0/memory.monitor=0/watchdog=0`
+  已是低开销状态；**不动 filter**（车辆信号过滤，风险高）。S 级日志抑制后 CPU 也无变化，
+  说明它不是在烧日志。
+- **语音助手（0.44 核）**：线程只有 `recorder_thread 33%` + `VwWorkingThread 10.2%`
+  （讯飞常驻唤醒引擎）；关闭即失去“你好小安”/语音控车，按用户“不影响功能点”原则不动。
+- **sdkservice（13% 单核）**：主耗在 `HwBinder:1675_1 9.3%`，`dumpsys activity services`
+  显示 CaSdkService 有 30+ 个系统/三方客户端绑定（桌面、语音、EVS、DMS、音乐、导航…），
+  是整车 CA SDK 中枢；我方仅在界面/面板可见时每 2 s 读一次 CA，本次优化后隐藏时不调用。
+- **EVS/DMS/相机链（合计 ~0.25 核）**：`caevsserver 7.9%`（DvrRenderThread/MuxerThread/
+  EncodeThread）、`evs.appservice 5.3%`、`dms 5.6%`、`camera.provider 2.4%`、
+  `cameraserver 1.8%`、`evs@1.1-hw 3%`，都是安全/环视/记录仪功能，不动。
+- **音频 HAL（7.4~10.4% 内核态）**：`audio_hal_cap/ref` 仍 ~30k 次切换/秒；之前已证伪关语音
+  无效，重启 HAL 后一旦开麦也会重建线程，且需惊动音频服务，不动。
+- **HWC 合成**：内部屏 5 层中只有状态/导航栏 2 层走 CLIENT，我方 64×36 预连层走 DEVICE；
+  不是它把整屏逼进 GPU 合成。
+- **调度/绑核**：`/dev/cpuset`、`/sys/devices/system/cpu/...` 全部 root:root，shell 仅 2000
+  组无写权限；SELinux=Permissive 只能让 App 写 `log.tag.*`/`ctl.*` 属性，绕不过 DAC，
+  所以不能给语音/音频绑小核或改 nice。
+- **data-collect-center 停止的副作用**：停掉后 sdalauncher/sdamedia 的 `DataCollectProxy`
+  每 ~53 ms 打一条 `binder is null`（sdalauncher CPU 9.2% vs 运行时 7.1%，data-collect
+  自身 3.6%）；已用 `log.tag.DataCollectProxy=S` 压掉日志，净 CPU 仍略降。设置页开关
+  关掉可恢复原厂采集。
+- **cached_apps_freezer/use_freezer=false**：缓存进程 ~十余个但 CPU 基本为 0，内存余量
+  2~3 GB，开 freezer 收益不明且可能推迟后台消息，不做。
+
+### 3. 结论
+
+零功能损失范围内能榨的已基本榨完：我方从 ~27% 降到 ~13% 单核（其中约 8% 是打灯秒开必须的
+实时解码/渲染），系统日志/诊断零散负载已清，动画已减半。剩余 >1.5 核的 CPU 全部对应
+导航引擎、语音唤醒、SOA 信号桥、EVS/DMS、音频 HAL 等厂商功能本身，应用层无 root/无 OTA
+无法再砍；下一步要再快只能从厂商 OTA 或用户接受关掉某项功能（如语音助手省 ~0.44 核）。
+
 ### 5. 原则与建议
 
 1. **用户 2026-12-20 明确：只做不影响现有功能点的优化**。语音助手**不长期停用**

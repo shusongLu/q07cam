@@ -40,7 +40,7 @@ public class CameraOverlay {
     private static final String URL_RIGHT = "rtsp://172.16.6.26:8888/rt";
 
     private static final float HIDDEN_ALPHA = 0.004f;
-    private static final int HIDDEN_W = 640, HIDDEN_H = 360;
+    private static final int HIDDEN_W = 64, HIDDEN_H = 36;
     private static final int MIN_W = 480, MAX_W = 2400;
 
     /** carapp 的默认布局。 */

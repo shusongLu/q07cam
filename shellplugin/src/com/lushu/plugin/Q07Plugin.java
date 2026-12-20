@@ -4042,12 +4042,14 @@ public class Q07Plugin implements Plugin {
                         {"log.tag.android.hardware.automotive.soabridge@1.0-service", "W"},
                         {"log.tag.newImssdklibrary", "W"},
                         {"log.tag.CaEvs", "W"},
-                        {"log.tag.AdasServiceEHR-D20251121", "W"},
-                        {"log.tag.SoaBridge_Basc_APAAddlObj_Client", "W"},
-                        {"log.tag.SoaBridge_Basc_HZPParkInteract_Client", "W"},
-                        {"log.tag.SoaBridge_Basc_HZPMpgInteract_Client", "W"},
-                        {"log.tag.SoaBridge_Basc_HZPMapMng_Client", "W"},
-                        {"log.tag.SoaBridge_Basc_HZPRenderRS_Client", "W"},
+                        {"log.tag.DataCollectProxy", "S"},
+                        {"log.tag.AdasServiceEHR-D20251121", "S"},
+                        {"log.tag.SoaBridge_Basc_APAAddlObj_Client", "S"},
+                        {"log.tag.SoaBridge_Basc_HZPParkInteract_Client", "S"},
+                        {"log.tag.SoaBridge_Basc_HZPMpgInteract_Client", "S"},
+                        {"log.tag.SoaBridge_Basc_HZPMapMng_Client", "S"},
+                        {"log.tag.SoaBridge_Basc_HZPRenderRS_Client", "S"},
+                        {"log.tag.SoaBridge_Basc_VehSpd_Client", "S"},
                 };
                 int ok = 0;
                 for (String[] p : kv) {
@@ -4152,11 +4154,18 @@ public class Q07Plugin implements Plugin {
                     onUnlocked();
                 }
                 if (soa == null) initSoa();
-                if (soaReady) poll();
-                caMaybeBind();
-                caRead();
-                camFrames = camera == null ? -1 : camera.frames();
-                ui.post(this::render);
+                // 只有帮我方页面/悬浮面板/副驾投屏真正显示时才轮询数据和刷新 UI；
+                // 否则既省 SOA/CA 调用，也省主线程格式化与 TextView 更新（转向灯线程独立运行不受影响）。
+                boolean uiActive = uiVisible
+                        || (panel != null && (panel.isShown() || panel.isAuxShown()))
+                        || (presentation != null && presentation.isShowing());
+                if (uiActive) {
+                    if (soaReady) poll();
+                    caMaybeBind();
+                    caRead();
+                    camFrames = camera == null ? -1 : camera.frames();
+                    ui.post(this::render);
+                }
             } catch (Throwable t) {
                 Log.w(TAG, "loop: " + t);
             }
