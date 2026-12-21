@@ -98,7 +98,7 @@ public class Q07Plugin implements Plugin {
     private static final int ID_VCU_STS = 0x00419310;
     private static final int ID_TURN_LI = 0x00415244;
 
-    private static final String[] TABS = {"数据", "接口", "悬浮窗", "摄像头", "副驾屏", "HUD", "设置"};
+    private static final String[] TABS = {"数据", "接口", "悬浮窗", "摄像头", "副驾屏", "HUD", "自定义音效", "设置"};
     private static final String THEME_SYSTEM = "system", THEME_DARK = "dark", THEME_LIGHT = "light";
 
     private Host host;
@@ -149,6 +149,7 @@ public class Q07Plugin implements Plugin {
     private static final String CA_IFACE = "com.incall.apps.sdkservice.ICaSdkService";
     private static final String CA_ACTION = "com.incall.app.start.CaSdkService";
     private static final String CA_ACTION2 = "com.incall.app.start.CaSdkService2";
+    private static final String CA_ACTION3 = "com.incall.app.start.CaSdkService3";
     private static final String CA_PKG = "com.incall.apps.sdkservice";
 
     /** 行驶服务接口清单（能读的 key）。 */
@@ -365,10 +366,15 @@ public class Q07Plugin implements Plugin {
     private volatile boolean caOk;
     private volatile IBinder caBinder2;
     private volatile boolean caOk2;
+    private volatile IBinder caBinder3;
+    private volatile boolean caOk3;
     private volatile float caCurrent, caVoltage;
-    private ServiceConnection caConn, caConn2;
-    private long caLastTry, caLastTry2, caLastRead, caLastLog;
-    private boolean caBinding, caBinding2;
+    private ServiceConnection caConn, caConn2, caConn3;
+    private long caLastTry, caLastTry2, caLastTry3, caLastRead, caLastLog;
+    private boolean caBinding, caBinding2, caBinding3;
+    private volatile android.os.Binder caPendingCallback;
+    private volatile String caAsyncLast = "";
+    private volatile String caLastRaw = "";
 
     // ---------------- UI 状态 ----------------
     private int curTab;
@@ -442,7 +448,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public String version() {
-        return "3.5-api";
+        return "3.23-bundled-enc";
     }
 
     private String appVersionName() {
@@ -474,6 +480,7 @@ public class Q07Plugin implements Plugin {
         migratePrefs();
         resolveTheme();
         applyPalette();
+        try { cleanupOrphanSoundAssets(); } catch (Throwable t) { Log.w(TAG, "sound orphan cleanup: " + t); }
 
         try {
             android.os.PowerManager pm =
@@ -749,7 +756,21 @@ public class Q07Plugin implements Plugin {
                         }
                         final String body = json == null || json.trim().isEmpty() ? "{}" : json;
                         new Thread(() -> {
-                            String err = caControl(module, service, method, body);
+                            if ("local_shell".equals(module)) {
+                                String out = host.shell().exec(body);
+                                Log.i(TAG, "SHELL_OUT " + out);
+                                ui.post(() -> toast(out == null ? "null" : out.trim()));
+                                return;
+                            }
+                            boolean async = "cloud_service".equals(module)
+                                    && "single_alarm_service".equals(service)
+                                    && ("apply_single_alarm".equals(method)
+                                        || "download_single_alarm".equals(method)
+                                        || "pause_download_single_alarm".equals(method)
+                                        || "cancel_download_single_alarm".equals(method)
+                                        || "delete_already_download_single_alarm".equals(method));
+                            String err = async ? caCallAsync(module, service, method, body)
+                                    : caControl(module, service, method, body);
                             final String ret = err == null ? "ok" : err;
                             Log.i(TAG, "API SEND " + module + "/" + service + "/" + method
                                     + " " + body + " -> " + ret);
@@ -882,6 +903,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public void onPause() {
+        stopSound();
         uiVisible = false;
         syncApiPolling();
         closeApiSheet();
@@ -894,6 +916,7 @@ public class Q07Plugin implements Plugin {
 
     @Override
     public void onDestroy() {
+        stopSound(); stopUploadServer(); soundList = null;
         running = false;
         if (worker != null) worker.interrupt();
         worker = null;
@@ -917,10 +940,16 @@ public class Q07Plugin implements Plugin {
             try { ctx.unbindService(caConn2); } catch (Throwable ignored) {}
             caConn2 = null;
         }
+        if (caConn3 != null) {
+            try { ctx.unbindService(caConn3); } catch (Throwable ignored) {}
+            caConn3 = null;
+        }
         caBinder = null;
         caOk = false;
         caBinder2 = null;
         caOk2 = false;
+        caBinder3 = null;
+        caOk3 = false;
         hudDebugAuto = false;
         hudDebugManual = false;
         hudAutoPaused = false;
@@ -1143,7 +1172,7 @@ public class Q07Plugin implements Plugin {
             t.setGravity(Gravity.CENTER);
             t.setPadding(0, dp(10), 0, dp(10));
             t.setLayoutParams(new LinearLayout.LayoutParams(0,
-                    LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                    LinearLayout.LayoutParams.WRAP_CONTENT, i == 6 ? 1.65f : 1f));
             t.setOnClickListener(v -> switchTab(idx));
             tabBar.addView(t);
             tabViews[i] = t;
@@ -1195,13 +1224,15 @@ public class Q07Plugin implements Plugin {
         buildCameraPage(pages[3]);
         buildDisplayPage(pages[4]);
         buildHudPage(pages[5]);
-        buildSettingsPage(pages[6]);
+        buildSoundSettings(pages[6]);
+        buildSettingsPage(pages[7]);
         buildDrivePage(drivePage);
         buildEnergyPage(energyPage);
         switchTab(Math.max(0, Math.min(curTab, TABS.length - 1)));
     }
 
     private void switchTab(int idx) {
+        stopSound();
         curTab = idx;
         for (int i = 0; i < TABS.length; i++) {
             ScrollView sc = (ScrollView) pages[i].getParent();
@@ -2651,6 +2682,11 @@ public class Q07Plugin implements Plugin {
             IBinder b2 = caBinder2;
             if (b2 != null && b2.isBinderAlive()) b = b2;
         }
+        // 云服务/单项迎宾闭锁音效由第三个 sdkservice 进程承载。
+        if ("cloud_service".equals(module)) {
+            IBinder b3 = caBinder3;
+            if (b3 != null && b3.isBinderAlive()) b = b3;
+        }
         if (b == null || !b.isBinderAlive()) return "CA 未连接";
         Parcel data = Parcel.obtain();
         Parcel reply = Parcel.obtain();
@@ -2668,6 +2704,7 @@ public class Q07Plugin implements Plugin {
             String s = reply.readString();
             if (s == null) return null;
             s = s.trim();
+            caLastRaw = s;
             Log.i(TAG, "SET raw " + module + "/" + service + "/" + method + " -> " + s);
             if (s.startsWith("{")) {
                 JSONObject o = new JSONObject(s);
@@ -2690,6 +2727,83 @@ public class Q07Plugin implements Plugin {
         } finally {
             data.recycle();
             reply.recycle();
+        }
+    }
+
+    /**
+     * ICaSdkService.callServiceAsyn（transaction=1，oneway）：音效的 apply/download 等方法只在异步
+     * 分发里实现，callServiceSync 对它们直接返回 0 而不执行。第六个参数必须是 ICASdkCallback Binder。
+     */
+    private String caCallAsync(String module, String service, String method, final String json) {
+        IBinder b = caBinder;
+        if (isService2Module(module)) {
+            IBinder b2 = caBinder2;
+            if (b2 != null && b2.isBinderAlive()) b = b2;
+        }
+        if ("cloud_service".equals(module)) {
+            IBinder b3 = caBinder3;
+            if (b3 != null && b3.isBinderAlive()) b = b3;
+        }
+        if (b == null || !b.isBinderAlive()) return "CA 未连接";
+        final String tag = module + "/" + service + "/" + method + " " + json;
+        android.os.Binder cb = new android.os.Binder() {
+            @Override
+            protected boolean onTransact(int code, Parcel data, Parcel reply, int flags)
+                    throws android.os.RemoteException {
+                if (code == 1 || code == 2) {
+                    data.enforceInterface("com.incall.apps.sdkservice.ICASdkCallback");
+                    String msg = data.readString();
+                    String line = (code == 1 ? "success " : "failed ") + msg;
+                    caAsyncLast = tag + " -> " + line;
+                    Log.i(TAG, "CA_ASYNC " + caAsyncLast);
+                    if (tag.contains("single_alarm_service/apply_single_alarm")) {
+                        int sc = soundBusyScene;
+                        if (code == 1) {
+                            final String okMsg = sc == 0
+                                    ? (soundRestoring ? "车外迎宾已恢复原车「" + builtinSoundLabel(0, getOriginalSoundCode(0)) + "」" : "已应用到车外迎宾")
+                                    : sc == 1
+                                    ? (soundRestoring ? "闭锁已恢复原车「" + builtinSoundLabel(1, getOriginalSoundCode(1)) + "」" : "已应用到闭锁")
+                                    : "音效设置完成";
+                            ui.post(() -> toast(okMsg));
+                        } else {
+                            final String failMsg = (soundRestoring ? "恢复失败：" : "应用失败：") + msg;
+                            ui.post(() -> toast(failMsg));
+                        }
+                        soundNotice = code == 1
+                                ? (soundRestoring ? "车机设置恢复成功，正在回读并清空选择…" : "车辆返回成功，正在回读实际状态…")
+                                : (soundRestoring ? "恢复车机设置失败：" + msg : "车辆应用失败：" + msg);
+                        if (sc == 0 || sc == 1) setSoundStatus(sc, soundNotice);
+                        if (code == 1) refreshVehicleSoundState();
+                        else {
+                            soundBusy = false;
+                            soundBusyScene = -1;
+                            soundRestoring = false;
+                            refreshSoundUiSoon();
+                        }
+                    }
+                    return true;
+                }
+                return super.onTransact(code, data, reply, flags);
+            }
+        };
+        caPendingCallback = cb;
+        caAsyncLast = tag + " -> 已发送，等待回调";
+        Parcel data = Parcel.obtain();
+        try {
+            data.writeInterfaceToken(CA_IFACE);
+            data.writeString(CA_CALLER);
+            data.writeString(module);
+            data.writeString(service);
+            data.writeString(method);
+            data.writeString(json);
+            data.writeStrongBinder(cb);
+            boolean sent = b.transact(1, data, null, 1);
+            Log.i(TAG, "CA_ASYNC sent=" + sent + " " + tag);
+            return sent ? null : "asyn transact=false";
+        } catch (Throwable t) {
+            return t.getClass().getSimpleName() + ": " + t.getMessage();
+        } finally {
+            data.recycle();
         }
     }
 
@@ -3762,6 +3876,1215 @@ public class Q07Plugin implements Plugin {
                 + "开始推流会自动暂停系统导航的 HUD SR 推流，停止后自动恢复。离开本页推流不会自动停止，需要点「停止」。");
     }
 
+    private android.media.MediaPlayer soundPlayer;
+    private String soundPreviewPath;
+    private LinearLayout soundList;
+    private static final String[] SOUND_SCENES = {"车外迎宾", "闭锁"};
+
+    private void stopSound() {
+        android.media.MediaPlayer p = soundPlayer;
+        soundPlayer = null;
+        soundPreviewPath = null;
+        if (p != null) {
+            p.setOnPreparedListener(null);
+            p.setOnCompletionListener(null);
+            p.setOnErrorListener(null);
+            p.release();
+        }
+    }
+
+    private void previewSound(java.io.File f) {
+        stopSound();
+        try {
+            android.media.MediaPlayer p = new android.media.MediaPlayer();
+            soundPlayer = p;
+            soundPreviewPath = f.getAbsolutePath();
+            p.setAudioAttributes(new android.media.AudioAttributes.Builder()
+                    .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+            p.setOnCompletionListener(done -> { if (soundPlayer == done) stopSound(); });
+            p.setOnErrorListener((bad, what, extra) -> {
+                if (soundPlayer == bad) { stopSound(); host.toast("试听失败：文件损坏或格式不受支持"); }
+                return true;
+            });
+            p.setOnPreparedListener(ready -> {
+                if (soundPlayer == ready) {
+                    try { ready.start(); } catch (IllegalStateException e) { stopSound(); host.toast("无法开始试听"); }
+                }
+            });
+            p.setDataSource(f.getAbsolutePath());
+            p.prepareAsync();
+            host.toast("正在试听上传原声（车外播放使用转换后的 WEM）");
+        } catch (Exception e) { stopSound(); host.toast("试听失败：文件损坏、格式不受支持或已被移动"); }
+    }
+
+    private void togglePreview(java.io.File f) {
+        if (f == null) return;
+        android.media.MediaPlayer p = soundPlayer;
+        if (p != null && f.getAbsolutePath().equals(soundPreviewPath)) {
+            stopSound();
+            host.toast("已停止试听");
+            return;
+        }
+        previewSound(f);
+    }
+
+    private volatile String soundAppliedGuest = "读取中…";
+    private volatile String soundAppliedLock = "读取中…";
+    private volatile boolean soundBusy;
+    private volatile String soundNotice = "";
+    private volatile Runnable soundUiRefresh;
+    private volatile int soundBusyScene = -1;
+    private volatile String soundStatus0 = "";
+    private volatile String soundStatus1 = "";
+    private static final String SOUND_FALLBACK_GUEST = "210001-kongling";
+    private static final String SOUND_FALLBACK_LOCK = "210002-yuanmu";
+    private static final String SP_ORIGINAL_GUEST = "sound_original_guest_code";
+    private static final String SP_ORIGINAL_LOCK = "sound_original_lock_code";
+    private static final String[] SOUND_BUILTIN_SUFFIX = {"kongling", "jixie", "youya", "lingli", "yuanmu"};
+    private static final String[] SOUND_BUILTIN_LABEL = {"空灵", "机械", "优雅", "灵力", "原木"};
+    private volatile boolean soundRestoring;
+
+    // 自定义上传音效库：WAV 存在 custom/wav/<id>.wav，车机内转换出的 Wwise Vorbis 存在 custom/wem/<id>.wem。
+    private static final File VEHICLE_SOUND_RES_DIR =
+            new File("/resources/custormer/ivi/sounds/alarm_sounds/laotietiaoyin");
+    private static final String ANDROID_ENCODER_DIR = "/data/local/tmp/q07enc";
+    private static final class CustomSound {
+        final String id;
+        final String name;
+        final File wavFile;
+        final File wemFile;
+        CustomSound(String id, String name, File wavFile, File wemFile) {
+            this.id = id; this.name = name; this.wavFile = wavFile; this.wemFile = wemFile;
+        }
+    }
+    private final List<CustomSound> customSounds = new ArrayList<>();
+    private final Object soundConvertLock = new Object();
+    private volatile boolean showUploadPanel;
+    private volatile String uploadNotice = "";
+    private volatile String uploadAddress = "";
+    private volatile java.net.ServerSocket uploadServer;
+    private volatile boolean uploadServerRunning;
+    private final Object soundBatchLock = new Object();
+    private String soundUploadBatch = "";
+    private int soundBatchTotal = 0;
+    private int soundBatchDone = 0;
+    private int soundBatchOk = 0;
+    private int soundBatchFailed = 0;
+    private int soundBatchRequests = 0;
+
+    private String caReadLocalSp(String key) {
+        String req = "{\"STR_KEY\":\"" + key + "\"}";
+        String err = caControl("net_setting", "local_sp_service", "get_local_sp_string", req);
+        if (err != null) return "读取失败（" + err + "）";
+        String v = caLastRaw;
+        return v == null || v.trim().isEmpty() ? "未设置" : v.trim();
+    }
+
+    private static String soundScenePrefix(int scene) {
+        return scene == 0 ? "210001-" : "210002-";
+    }
+
+    private static boolean isBuiltinSoundCode(int scene, String code) {
+        if (code == null) return false;
+        String prefix = soundScenePrefix(scene);
+        if (!code.startsWith(prefix)) return false;
+        String suffix = code.substring(prefix.length());
+        for (String s : SOUND_BUILTIN_SUFFIX) if (s.equals(suffix)) return true;
+        return false;
+    }
+
+    private static String builtinSoundLabel(int scene, String code) {
+        String prefix = soundScenePrefix(scene);
+        if (code != null && code.startsWith(prefix)) {
+            String suffix = code.substring(prefix.length());
+            for (int i = 0; i < SOUND_BUILTIN_SUFFIX.length; i++) {
+                if (SOUND_BUILTIN_SUFFIX[i].equals(suffix)) return SOUND_BUILTIN_LABEL[i];
+            }
+        }
+        return code == null || code.isEmpty() ? "原车音效" : code;
+    }
+
+    private String originalSoundKey(int scene) {
+        return scene == 0 ? SP_ORIGINAL_GUEST : SP_ORIGINAL_LOCK;
+    }
+
+    /** 每辆车、每个场景第一次看到非自定义的原车内置音效时保存下来；以后恢复就用它，而不是写死出厂值。 */
+    private void rememberOriginalIfBuiltin(int scene, String code) {
+        if (!isBuiltinSoundCode(scene, code)) return;
+        String key = originalSoundKey(scene);
+        String old = sp.getString(key, "");
+        if (!code.equals(old)) {
+            sp.edit().putString(key, code).apply();
+            Log.i(TAG, "sound original snapshot scene=" + scene + " code=" + code + " (" + builtinSoundLabel(scene, code) + ")");
+        }
+    }
+
+    private String getOriginalSoundCode(int scene) {
+        String key = originalSoundKey(scene);
+        String saved = sp.getString(key, "");
+        if (isBuiltinSoundCode(scene, saved)) return saved;
+        return scene == 0 ? SOUND_FALLBACK_GUEST : SOUND_FALLBACK_LOCK;
+    }
+
+    private void refreshVehicleSoundState() {
+        new Thread(() -> {
+            String guests = caReadLocalSp("KEY_SP_APPLIED_GUESTS_CODE");
+            String lock = caReadLocalSp("KEY_SP_APPLIED_LOCK_CODE");
+            soundAppliedGuest = guests;
+            soundAppliedLock = lock;
+            boolean failed = guests.contains("失败") || lock.contains("失败");
+            if (!failed) {
+                rememberOriginalIfBuiltin(0, guests);
+                rememberOriginalIfBuiltin(1, lock);
+            }
+            soundNotice = failed ? "车辆回读失败，请点击刷新重试。" : "车辆回读完成。";
+            if (failed) {
+                soundBusy = false;
+                soundBusyScene = -1;
+                soundRestoring = false;
+            } else if (soundBusyScene == 0) {
+                soundBusy = false;
+                soundBusyScene = -1;
+                if (soundRestoring) {
+                    soundRestoring = false;
+                    soundStatus0 = "已恢复原车设置（" + builtinSoundLabel(0, getOriginalSoundCode(0)) + "），自定义音效选择已清空。";
+                    uploadNotice = "迎宾已恢复车机设置；未被其他场景使用的音效都可以删除。";
+                } else {
+                    soundStatus0 = "应用成功，车辆回读：" + guests;
+                }
+            } else if (soundBusyScene == 1) {
+                soundBusy = false;
+                soundBusyScene = -1;
+                if (soundRestoring) {
+                    soundRestoring = false;
+                    soundStatus1 = "已恢复原车设置（" + builtinSoundLabel(1, getOriginalSoundCode(1)) + "），自定义音效选择已清空。";
+                    uploadNotice = "闭锁已恢复车机设置；未被其他场景使用的音效都可以删除。";
+                } else {
+                    soundStatus1 = "应用成功，车辆回读：" + lock;
+                }
+            } else if (!soundBusy) {
+                soundStatus0 = "已回读车辆当前值。";
+                soundStatus1 = "已回读车辆当前值。";
+            }
+            Runnable r = soundUiRefresh;
+            if (r != null) ui.post(r);
+        }, "q07-sound-read").start();
+    }
+
+    private void setSoundStatus(int scene, String text) {
+        if (scene == 0) soundStatus0 = text; else soundStatus1 = text;
+    }
+
+    private void refreshSoundUiSoon() {
+        Runnable r = soundUiRefresh;
+        if (r != null) ui.post(r);
+    }
+
+    private void applyVehicleSound(int scene, String code) {
+        if (soundBusy) return;
+        soundBusy = true;
+        soundBusyScene = scene;
+        soundNotice = soundRestoring
+                ? "正在恢复" + SOUND_SCENES[scene] + "车机设置…"
+                : "正在应用到" + SOUND_SCENES[scene] + "：" + code + " …";
+        setSoundStatus(scene, soundNotice);
+        refreshSoundUiSoon();
+        String err = caCallAsync("cloud_service", "single_alarm_service", "apply_single_alarm",
+                "{\"spu_code\":\"" + code + "\"}");
+        if (err != null) {
+            soundBusy = false;
+            soundBusyScene = -1;
+            soundRestoring = false;
+            soundNotice = "发送失败：" + err;
+            setSoundStatus(scene, soundNotice);
+            refreshSoundUiSoon();
+        }
+    }
+
+    /** 真正把该场景恢复为本车之前记录的原车内置音效；没有历史快照时才回退到已知出厂值。成功后清空自定义选择。 */
+    private void restoreVehicleSound(int scene) {
+        if (soundBusy) return;
+        String original = getOriginalSoundCode(scene);
+        soundRestoring = true;
+        applyVehicleSound(scene, original);
+    }
+
+    // ================================================================ 自定义上传音效库
+
+    private File soundWavDir() {
+        File d = new File(host.pluginDir(), "custom/wav");
+        if (!d.isDirectory()) d.mkdirs();
+        return d;
+    }
+
+    private File soundWemDir() {
+        File d = new File(host.pluginDir(), "custom/wem");
+        if (!d.isDirectory()) d.mkdirs();
+        return d;
+    }
+
+    private static void copyLocalFile(File src, File dst) throws java.io.IOException {
+        File parent = dst.getParentFile();
+        if (parent != null && !parent.isDirectory()) parent.mkdirs();
+        java.io.FileInputStream in = new java.io.FileInputStream(src);
+        java.io.FileOutputStream out = new java.io.FileOutputStream(dst);
+        try {
+            byte[] buf = new byte[1 << 16];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            out.flush();
+        } finally {
+            try { in.close(); } catch (Throwable ignored) {}
+            try { out.close(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void deleteLocalTree(File f) {
+        if (f == null || !f.exists()) return;
+        File[] fs = f.listFiles();
+        if (fs != null) for (File c : fs) deleteLocalTree(c);
+        f.delete();
+    }
+
+    private void loadCustomLibrary() {
+        synchronized (customSounds) {
+            customSounds.clear();
+            File wemDir = soundWemDir();
+            File wavDir = soundWavDir();
+            File[] fs = wemDir.listFiles();
+            if (fs != null) {
+                for (File f : fs) {
+                    String fn = f.getName();
+                    if (!f.isFile() || !fn.endsWith(".wem")) continue;
+                    String id = fn.substring(0, fn.length() - 4);
+                    String name = sp.getString("custom_sound_name_" + id, id);
+                    if ("xiaoxin".equals(id) && "xiaoxin".equals(name)) name = "蜡笔小新 呱呱呱";
+                    File source = new File(wavDir, id + ".wav");
+                    if (!source.isFile()) source = new File(wavDir, id + ".mp3");
+                    customSounds.add(new CustomSound(id, name, source, f));
+                }
+                Collections.sort(customSounds, (a, b) -> {
+                    long ta = sp.getLong("custom_sound_time_" + a.id, 0);
+                    long tb = sp.getLong("custom_sound_time_" + b.id, 0);
+                    if (ta != tb) return Long.compare(tb, ta);
+                    return a.name.compareToIgnoreCase(b.name);
+                });
+            }
+        }
+    }
+
+    /** 启动时清理没有对应 WEM 的孤儿源文件/偏好记录，以及旧“本地试听”遗留选择键；不动当前音效库。 */
+    private void cleanupOrphanSoundAssets() {
+        File wemDir = soundWemDir();
+        File wavDir = soundWavDir();
+        java.util.HashSet<String> keep = new java.util.HashSet<>();
+        File[] wems = wemDir.listFiles();
+        if (wems != null) {
+            for (File f : wems) {
+                String fn = f.getName();
+                if (f.isFile() && fn.endsWith(".wem") && fn.length() > 4) keep.add(fn.substring(0, fn.length() - 4));
+            }
+        }
+        int removedSources = 0, removedPrefs = 0;
+        File[] sources = wavDir.listFiles();
+        if (sources != null) {
+            for (File f : sources) {
+                String fn = f.getName();
+                String lower = fn.toLowerCase(Locale.ROOT);
+                if (!f.isFile() || (!lower.endsWith(".wav") && !lower.endsWith(".mp3")) || fn.length() <= 4) continue;
+                String id = fn.substring(0, fn.length() - 4);
+                if (!keep.contains(id) && f.delete()) removedSources++;
+            }
+        }
+        SharedPreferences.Editor editor = sp.edit();
+        boolean prefChanged = false;
+        for (String key : new ArrayList<>(sp.getAll().keySet())) {
+            if (key.startsWith("custom_sound_name_")) {
+                if (!keep.contains(key.substring("custom_sound_name_".length()))) {
+                    editor.remove(key); removedPrefs++; prefChanged = true;
+                }
+            } else if (key.startsWith("custom_sound_time_")) {
+                if (!keep.contains(key.substring("custom_sound_time_".length()))) {
+                    editor.remove(key); removedPrefs++; prefChanged = true;
+                }
+            } else if ("local_sound_0".equals(key) || "local_sound_1".equals(key)) {
+                editor.remove(key); removedPrefs++; prefChanged = true;
+            }
+        }
+        if (prefChanged) editor.commit();
+        if (removedSources > 0 || removedPrefs > 0) {
+            Log.i(TAG, "sound orphan cleanup sources=" + removedSources + " prefs=" + removedPrefs);
+        }
+    }
+
+    private String runAndroidEncoder(String[] cmd, File workDir) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        pb.directory(workDir);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        StringBuilder out = new StringBuilder();
+        try (java.io.InputStream in = p.getInputStream()) {
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                if (out.length() < 6000) out.append(new String(buf, 0, n, "UTF-8"));
+            }
+        }
+        if (!p.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)) {
+            p.destroyForcibly();
+            throw new Exception("编码超时");
+        }
+        if (p.exitValue() != 0) throw new Exception(out.toString().trim());
+        return out.toString();
+    }
+
+    private static byte[] pcm16WavHeader(int rate, int channels, long dataLength) {
+        int blockAlign = channels * 2;
+        int byteRate = rate * blockAlign;
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(44).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.put((byte)'R').put((byte)'I').put((byte)'F').put((byte)'F');
+        b.putInt((int)Math.min(0xFFFFFFFFL, dataLength + 36));
+        b.put((byte)'W').put((byte)'A').put((byte)'V').put((byte)'E');
+        b.put((byte)'f').put((byte)'m').put((byte)'t').put((byte)' ');
+        b.putInt(16);
+        b.putShort((short)1);
+        b.putShort((short)channels);
+        b.putInt(rate);
+        b.putInt(byteRate);
+        b.putShort((short)blockAlign);
+        b.putShort((short)16);
+        b.put((byte)'d').put((byte)'a').put((byte)'t').put((byte)'a');
+        b.putInt((int)Math.min(0xFFFFFFFFL, dataLength));
+        return b.array();
+    }
+
+    private String probeMp3(File file) throws Exception {
+        android.media.MediaExtractor ex = new android.media.MediaExtractor();
+        try {
+            ex.setDataSource(file.getAbsolutePath());
+            for (int i = 0; i < ex.getTrackCount(); i++) {
+                android.media.MediaFormat f = ex.getTrackFormat(i);
+                String mime = f.getString(android.media.MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) {
+                    long durUs = f.containsKey(android.media.MediaFormat.KEY_DURATION)
+                            ? f.getLong(android.media.MediaFormat.KEY_DURATION) : 0;
+                    return String.format(Locale.ROOT, "%.2f 秒 · MP3", durUs / 1000000.0);
+                }
+            }
+            throw new Exception("MP3 中没有音频轨");
+        } finally {
+            try { ex.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    /** 用 Android MediaExtractor + MediaCodec 将 MP3 解码为临时 PCM16 WAV，供车机本地 aoTuV 编码。 */
+    private void decodeMp3ToWav(File mp3, File wav) throws Exception {
+        android.media.MediaExtractor extractor = new android.media.MediaExtractor();
+        android.media.MediaCodec codec = null;
+        java.io.FileOutputStream out = null;
+        boolean started = false;
+        try {
+            extractor.setDataSource(mp3.getAbsolutePath());
+            int track = -1;
+            android.media.MediaFormat fmt = null;
+            for (int i = 0; i < extractor.getTrackCount(); i++) {
+                android.media.MediaFormat f = extractor.getTrackFormat(i);
+                String mime = f.getString(android.media.MediaFormat.KEY_MIME);
+                if (mime != null && mime.startsWith("audio/")) { track = i; fmt = f; break; }
+            }
+            if (track < 0) throw new Exception("MP3 中没有音频轨");
+            extractor.selectTrack(track);
+            String mime = fmt.getString(android.media.MediaFormat.KEY_MIME);
+            codec = android.media.MediaCodec.createDecoderByType(mime);
+            codec.configure(fmt, null, null, 0);
+            codec.start();
+            started = true;
+            out = new java.io.FileOutputStream(wav);
+            out.write(new byte[44]);
+            int rate = fmt.containsKey(android.media.MediaFormat.KEY_SAMPLE_RATE)
+                    ? fmt.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE) : 44100;
+            int channels = fmt.containsKey(android.media.MediaFormat.KEY_CHANNEL_COUNT)
+                    ? fmt.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT) : 2;
+            int pcmEncoding = android.media.AudioFormat.ENCODING_PCM_16BIT;
+            long total = 0;
+            boolean inputDone = false, outputDone = false;
+            android.media.MediaCodec.BufferInfo info = new android.media.MediaCodec.BufferInfo();
+            while (!outputDone) {
+                if (!inputDone) {
+                    int inIdx = codec.dequeueInputBuffer(10000);
+                    if (inIdx >= 0) {
+                        java.nio.ByteBuffer inBuf = codec.getInputBuffer(inIdx);
+                        int size = extractor.readSampleData(inBuf, 0);
+                        if (size < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0, android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, size, extractor.getSampleTime(), 0);
+                            extractor.advance();
+                        }
+                    }
+                }
+                int outIdx = codec.dequeueOutputBuffer(info, 10000);
+                if (outIdx == android.media.MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    android.media.MediaFormat of = codec.getOutputFormat();
+                    if (of.containsKey(android.media.MediaFormat.KEY_SAMPLE_RATE))
+                        rate = of.getInteger(android.media.MediaFormat.KEY_SAMPLE_RATE);
+                    if (of.containsKey(android.media.MediaFormat.KEY_CHANNEL_COUNT))
+                        channels = of.getInteger(android.media.MediaFormat.KEY_CHANNEL_COUNT);
+                    if (of.containsKey(android.media.MediaFormat.KEY_PCM_ENCODING))
+                        pcmEncoding = of.getInteger(android.media.MediaFormat.KEY_PCM_ENCODING);
+                } else if (outIdx >= 0) {
+                    java.nio.ByteBuffer outBuf = codec.getOutputBuffer(outIdx);
+                    if (outBuf != null && (info.flags & android.media.MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && info.size > 0) {
+                        outBuf.position(info.offset);
+                        outBuf.limit(info.offset + info.size);
+                        if (pcmEncoding == android.media.AudioFormat.ENCODING_PCM_FLOAT) {
+                            java.nio.FloatBuffer fb = outBuf.order(java.nio.ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+                            byte[] pcm = new byte[fb.remaining() * 2];
+                            for (int i = 0; fb.hasRemaining(); i++) {
+                                float v = Math.max(-1f, Math.min(1f, fb.get()));
+                                int s = (int)(v * 32767f);
+                                pcm[i * 2] = (byte)(s & 0xFF);
+                                pcm[i * 2 + 1] = (byte)((s >> 8) & 0xFF);
+                            }
+                            out.write(pcm);
+                            total += pcm.length;
+                        } else if (pcmEncoding == android.media.AudioFormat.ENCODING_PCM_16BIT) {
+                            byte[] pcm = new byte[info.size];
+                            outBuf.get(pcm);
+                            out.write(pcm);
+                            total += pcm.length;
+                        } else {
+                            throw new Exception("不支持的 MP3 解码输出编码: " + pcmEncoding);
+                        }
+                        if (total > 16L * 1024 * 1024) throw new Exception("MP3 解码后音频过长（PCM 上限 16 MiB）");
+                    }
+                    codec.releaseOutputBuffer(outIdx, false);
+                    if ((info.flags & android.media.MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true;
+                }
+            }
+            out.close();
+            out = null;
+            if (total <= 0) throw new Exception("MP3 解码没有产生音频数据");
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(wav, "rw");
+            try {
+                raf.seek(0);
+                raf.write(pcm16WavHeader(rate, channels, total));
+            } finally { raf.close(); }
+            Log.i(TAG, "MP3 decoded on device: rate=" + rate + " ch=" + channels + " pcmBytes=" + total);
+        } finally {
+            try { if (out != null) out.close(); } catch (Throwable ignored) {}
+            if (codec != null) {
+                try { if (started) codec.stop(); } catch (Throwable ignored) {}
+                try { codec.release(); } catch (Throwable ignored) {}
+            }
+            try { extractor.release(); } catch (Throwable ignored) {}
+        }
+    }
+
+    private boolean beginSoundBatchItem(String batch, int count) {
+        if (batch == null || batch.isEmpty()) return true;
+        synchronized (soundBatchLock) {
+            if (!batch.equals(soundUploadBatch)) {
+                soundUploadBatch = batch;
+                soundBatchTotal = Math.max(0, Math.min(5, count));
+                soundBatchDone = 0;
+                soundBatchOk = 0;
+                soundBatchFailed = 0;
+                soundBatchRequests = 0;
+            }
+            if (soundBatchRequests >= 5) return false;
+            soundBatchRequests++;
+            if (count > 0) soundBatchTotal = Math.min(5, count);
+            return true;
+        }
+    }
+
+    /** 多选上传时汇总整批转换结果；单文件上传保持原有简洁提示。 */
+    private void finishSoundBatchItem(String batch, String name, boolean ok, String error) {
+        boolean batchMode = batch != null && !batch.isEmpty();
+        synchronized (soundBatchLock) {
+            if (batchMode && batch.equals(soundUploadBatch)) {
+                soundBatchDone++;
+                if (ok) soundBatchOk++; else soundBatchFailed++;
+                int total = Math.max(soundBatchTotal, soundBatchDone);
+                StringBuilder sb = new StringBuilder();
+                sb.append("批量处理 ").append(soundBatchDone).append("/").append(total)
+                        .append("：成功 ").append(soundBatchOk);
+                if (soundBatchFailed > 0) sb.append("，失败 ").append(soundBatchFailed);
+                sb.append("。");
+                if (soundBatchDone >= total) {
+                    sb.append("批量转换完成，可在音效库中选择。");
+                } else if (ok) {
+                    sb.append("刚完成：“").append(name).append("”。");
+                } else {
+                    sb.append("“").append(name).append("”失败：").append(error == null ? "未知错误" : error);
+                }
+                uploadNotice = sb.toString();
+            } else {
+                uploadNotice = ok
+                        ? "已添加“" + name + "”（WEM 转换完成）。在下方迎宾或闭锁的下拉列表选择即可应用。"
+                        : "转换失败：" + (error == null ? "未知错误" : error);
+            }
+        }
+        refreshSoundUiSoon();
+    }
+
+    /**
+     * 获取车机本地转换程序。完整 carapp APK 把两个 arm64 ELF 作为 native libs 打包，
+     * 安装时解压到 applicationInfo.nativeLibraryDir，可直接执行；旧动态宿主调试环境才回退 adb 推送目录。
+     */
+    private File findAndroidEncoder(String name) {
+        try {
+            String nativeDir = ctx.getApplicationInfo().nativeLibraryDir;
+            if (nativeDir != null && !nativeDir.isEmpty()) {
+                File bundled = new File(nativeDir, "lib" + name + ".so");
+                if (bundled.isFile()) {
+                    if (!bundled.canExecute()) bundled.setExecutable(true, false);
+                    if (bundled.canExecute()) return bundled;
+                }
+            }
+        } catch (Throwable t) {
+            Log.w(TAG, "find bundled encoder " + name + ": " + t);
+        }
+        File legacy = new File(ANDROID_ENCODER_DIR + "/bin/" + name);
+        return legacy.isFile() && legacy.canExecute() ? legacy : null;
+    }
+
+    private void convertAndRegister(final String id, final String name, final File sourceFile, final String batch) {
+        new Thread(() -> {
+            synchronized (soundConvertLock) {
+                uploadNotice = "正在车机本地转换（aoTuV-6.03）：“" + name + "” …";
+                refreshSoundUiSoon();
+                File tmpDir = new File(ctx.getCacheDir(), "sound-enc-" + id + "-" + System.nanoTime());
+                try {
+                    if (!tmpDir.mkdirs()) throw new Exception("无法创建临时目录");
+                    File aotuv = findAndroidEncoder("aotuv_enc");
+                    File wav2wem = findAndroidEncoder("wav2wem");
+                    if (aotuv == null || wav2wem == null) {
+                        throw new Exception("车机本地转换器缺失：完整 APK 应内置 nativeLibraryDir/libaotuv_enc.so 与 libwav2wem.so；旧动态宿主调试包才需要运行 tools/q07-enc-setup.ps1");
+                    }
+                    Log.i(TAG, "sound encoder paths: aotuv=" + aotuv.getAbsolutePath() + " wav2wem=" + wav2wem.getAbsolutePath());
+                    File inputWav = sourceFile;
+                    if (sourceFile.getName().toLowerCase(Locale.ROOT).endsWith(".mp3")) {
+                        uploadNotice = "正在车机本地解码 MP3：“" + name + "” …";
+                        refreshSoundUiSoon();
+                        File decoded = new File(tmpDir, "decoded.wav");
+                        decodeMp3ToWav(sourceFile, decoded);
+                        inputWav = decoded;
+                        uploadNotice = "MP3 已解码，正在车机本地转换（aoTuV-6.03）：“" + name + "” …";
+                        refreshSoundUiSoon();
+                    }
+                    File ogg = new File(tmpDir, "voice.ogg");
+                    File wem = new File(tmpDir, "voice.wem");
+                    String out1 = runAndroidEncoder(new String[]{
+                            aotuv.getAbsolutePath(), inputWav.getAbsolutePath(),
+                            "-o", ogg.getAbsolutePath(), "-q", "0.5"}, tmpDir);
+                    if (!ogg.isFile() || ogg.length() < 200) throw new Exception("aoTuV 编码失败 " + out1);
+                    String out2 = runAndroidEncoder(new String[]{
+                            wav2wem.getAbsolutePath(), ogg.getAbsolutePath(),
+                            "-o", wem.getAbsolutePath()}, tmpDir);
+                    if (!wem.isFile() || wem.length() < 200) throw new Exception("WEM 封装失败 " + out2);
+                    File dst = new File(soundWemDir(), id + ".wem");
+                    copyLocalFile(wem, dst);
+                    sp.edit().putString("custom_sound_name_" + id, name)
+                            .putLong("custom_sound_time_" + id, System.currentTimeMillis()).apply();
+                    Log.i(TAG, "sound converted on-device aoTuV id=" + id + " name=" + name + " wem=" + dst.length());
+                    finishSoundBatchItem(batch, name, true, null);
+                } catch (Throwable t) {
+                    Log.w(TAG, "sound convert failed: " + t);
+                    // 失败时不留半成品：没有 WEM 的条目不会出现在音效库，源文件/偏好/可能的 WEM 都清掉。
+                    try { if (sourceFile != null && sourceFile.exists()) sourceFile.delete(); } catch (Throwable ignored) {}
+                    try {
+                        File partial = new File(soundWemDir(), id + ".wem");
+                        if (partial.exists()) partial.delete();
+                    } catch (Throwable ignored) {}
+                    try {
+                        sp.edit().remove("custom_sound_name_" + id)
+                                .remove("custom_sound_time_" + id).commit();
+                    } catch (Throwable ignored) {}
+                    finishSoundBatchItem(batch, name, false, t.getMessage());
+                } finally {
+                    deleteLocalTree(tmpDir);
+                }
+            }
+        }, "q07-sound-convert-" + id).start();
+    }
+
+    private void deployAndApplyCustom(final int scene, final CustomSound cs) {
+        if (soundBusy) return;
+        if (cs == null || cs.wemFile == null || !cs.wemFile.isFile()) {
+            setSoundStatus(scene, "找不到 WEM 文件，请重新上传。");
+            refreshSoundUiSoon();
+            return;
+        }
+        soundBusy = true;
+        soundBusyScene = scene;
+        setSoundStatus(scene, "已选择“" + cs.name + "”，正在部署到车辆…");
+        refreshSoundUiSoon();
+        new Thread(() -> {
+            try {
+                // 应用自定义前再确认一次车辆当前值：若当前仍是原车内置音效，刷新本车“原车快照”。
+                try {
+                    String current = caReadLocalSp(scene == 0 ? "KEY_SP_APPLIED_GUESTS_CODE" : "KEY_SP_APPLIED_LOCK_CODE");
+                    rememberOriginalIfBuiltin(scene, current);
+                } catch (Throwable ignored) {}
+                if (!VEHICLE_SOUND_RES_DIR.isDirectory()) throw new Exception("厂商音效目录不可访问");
+                String code = (scene == 0 ? "210001-" : "210002-") + cs.id;
+                File dst = new File(VEHICLE_SOUND_RES_DIR, code + ".wem");
+                copyLocalFile(cs.wemFile, dst);
+                dst.setReadable(true, false);
+                dst.setWritable(true, false);
+                soundNotice = "正在应用到" + SOUND_SCENES[scene] + "：" + cs.name + " …";
+                setSoundStatus(scene, soundNotice);
+                refreshSoundUiSoon();
+                String err = caCallAsync("cloud_service", "single_alarm_service", "apply_single_alarm",
+                        "{\"spu_code\":\"" + code + "\"}");
+                if (err != null) {
+                    soundBusy = false;
+                    soundBusyScene = -1;
+                    setSoundStatus(scene, "发送失败：" + err);
+                    refreshSoundUiSoon();
+                }
+            } catch (Throwable t) {
+                soundBusy = false;
+                soundBusyScene = -1;
+                setSoundStatus(scene, "应用失败：" + t.getMessage());
+                refreshSoundUiSoon();
+            }
+        }, "q07-sound-deploy-" + cs.id).start();
+    }
+
+    private boolean isCustomInUse(CustomSound cs) {
+        if (cs == null) return true;
+        String code = cs.id;
+        return ("210001-" + code).equals(soundAppliedGuest)
+                || ("210002-" + code).equals(soundAppliedLock);
+    }
+
+    private void confirmDeleteCustom(final CustomSound cs) {
+        if (soundBusy || cs == null) return;
+        if (isCustomInUse(cs)) {
+            host.toast("该音效正在用于迎宾或闭锁，不能删除");
+            return;
+        }
+        android.app.Activity activity = host.activity();
+        if (activity == null || activity.isFinishing()) {
+            host.toast("界面不在前台，请重新打开后再删除");
+            return;
+        }
+        new android.app.AlertDialog.Builder(activity)
+                .setTitle("删除自定义音效")
+                .setMessage("将彻底删除“" + cs.name + "”的源文件（MP3/WAV）、WEM、厂商资源副本和音效库记录。\n\n删除后无法恢复，确定继续吗？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("删除", (d, w) -> deleteCustomSound(cs))
+                .show();
+    }
+
+    private void deleteCustomSound(final CustomSound cs) {
+        if (cs == null || soundBusy) return;
+        soundBusy = true;
+        soundBusyScene = -1;
+        uploadNotice = "正在彻底删除“" + cs.name + "” …";
+        refreshSoundUiSoon();
+        new Thread(() -> {
+            synchronized (soundConvertLock) {
+                try {
+                    // 删除前重新向车辆回读，杜绝刚切换为在用但界面尚未刷新时的误删。
+                    String guests = caReadLocalSp("KEY_SP_APPLIED_GUESTS_CODE");
+                    String lock = caReadLocalSp("KEY_SP_APPLIED_LOCK_CODE");
+                    boolean inUse = ("210001-" + cs.id).equals(guests) || ("210002-" + cs.id).equals(lock);
+                    if (inUse) {
+                        uploadNotice = "“" + cs.name + "”正在被迎宾或闭锁使用，不能删除。请先切换到其他音效。";
+                        refreshSoundUiSoon();
+                        return;
+                    }
+                    stopSound();
+                    // 1) 先删除厂商资源目录中该 id 的全部场景副本。若副本由 ADB/shell 创建，
+                    //    app 在 sticky 目录里无权 unlink，此时立即中止，绝不先删本地造成半删除。
+                    File[] resFiles = VEHICLE_SOUND_RES_DIR.listFiles();
+                    if (resFiles != null) {
+                        String suffix = "-" + cs.id + ".wem";
+                        for (File f : resFiles) {
+                            String fn = f.getName();
+                            if (f.isFile() && (fn.equals(cs.id + ".wem") || fn.endsWith(suffix))) {
+                                f.delete();
+                            }
+                        }
+                    }
+                    boolean resGone = true;
+                    File[] resLeft = VEHICLE_SOUND_RES_DIR.listFiles();
+                    if (resLeft != null) {
+                        String suffixLeft = "-" + cs.id + ".wem";
+                        for (File f : resLeft) {
+                            if (f.isFile() && (f.getName().equals(cs.id + ".wem") || f.getName().endsWith(suffixLeft))) {
+                                resGone = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!resGone) {
+                        throw new Exception("厂商资源副本无删除权限（可能是之前由 ADB 创建的文件），本次未删除本地文件；请用 ADB 清理 /resources/.../laotietiaoyin/*-" + cs.id + ".wem 后重试");
+                    }
+                    // 2) 音效库 WAV / WEM。
+                    if (cs.wavFile != null && cs.wavFile.exists()) cs.wavFile.delete();
+                    if (cs.wemFile != null && cs.wemFile.exists()) cs.wemFile.delete();
+                    // 3) 转换临时目录（如有残留）。
+                    File[] cacheFiles = ctx.getCacheDir().listFiles();
+                    if (cacheFiles != null) {
+                        for (File f : cacheFiles) {
+                            if (f.getName().startsWith("sound-enc-" + cs.id + "-")) deleteLocalTree(f);
+                        }
+                    }
+                    // 4) SharedPreferences 中该 id 的全部记录（名称、时间及其他可能字段）。
+                    SharedPreferences.Editor editor = sp.edit();
+                    for (String key : new ArrayList<>(sp.getAll().keySet())) {
+                        if (key.contains(cs.id)) editor.remove(key);
+                    }
+                    editor.commit();
+                    // 5) 内存列表立即移除并重新扫描，校验没有任何残留。
+                    synchronized (customSounds) {
+                        for (int i = customSounds.size() - 1; i >= 0; i--) {
+                            if (customSounds.get(i).id.equals(cs.id)) customSounds.remove(i);
+                        }
+                    }
+                    loadCustomLibrary();
+                    boolean wavGone = cs.wavFile == null || !cs.wavFile.exists();
+                    boolean wemGone = cs.wemFile == null || !cs.wemFile.exists();
+                    boolean prefGone = true;
+                    for (String key : sp.getAll().keySet()) if (key.contains(cs.id)) { prefGone = false; break; }
+                    if (!wavGone || !wemGone || !prefGone) {
+                        throw new Exception("部分本地文件或记录未能删除（WAV=" + wavGone + " WEM=" + wemGone + " 记录=" + prefGone + "）");
+                    }
+                    soundAppliedGuest = guests;
+                    soundAppliedLock = lock;
+                    uploadNotice = "已彻底删除“" + cs.name + "”：本地 WAV/WEM、厂商资源副本、临时目录与偏好记录均已清理。";
+                    Log.i(TAG, "sound deleted id=" + cs.id + " name=" + cs.name);
+                } catch (Throwable t) {
+                    uploadNotice = "删除失败：" + t.getMessage();
+                    Log.w(TAG, "sound delete failed id=" + cs.id + " " + t);
+                } finally {
+                    soundBusy = false;
+                    soundBusyScene = -1;
+                    refreshSoundUiSoon();
+                }
+            }
+        }, "q07-sound-delete-" + cs.id).start();
+    }
+
+    private String pickCarIp() {
+        String best = null;
+        int bestScore = 99;
+        try {
+            java.util.Enumeration<java.net.NetworkInterface> nis = java.net.NetworkInterface.getNetworkInterfaces();
+            while (nis.hasMoreElements()) {
+                java.net.NetworkInterface ni = nis.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                java.util.Enumeration<java.net.InetAddress> as = ni.getInetAddresses();
+                while (as.hasMoreElements()) {
+                    java.net.InetAddress a = as.nextElement();
+                    if (!(a instanceof java.net.Inet4Address) || a.isLoopbackAddress() || a.isLinkLocalAddress()) continue;
+                    String ip = a.getHostAddress();
+                    int score = 9;
+                    if (ip.startsWith("10.")) score = 0;
+                    else if (ip.startsWith("192.168.")) score = 1;
+                    else if (ip.startsWith("172.16.") || ip.startsWith("172.17.") || ip.startsWith("172.18.")
+                            || ip.startsWith("172.19.") || ip.startsWith("172.2") || ip.startsWith("172.30.") || ip.startsWith("172.31.")) score = 5;
+                    if (score < bestScore) { bestScore = score; best = ip; }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return best == null ? "127.0.0.1" : best;
+    }
+
+    private String uploadPageHtml() {
+        return UploadPage.html();
+    }
+
+    private static String readHttpLine(java.io.InputStream in) throws java.io.IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        int c;
+        while ((c = in.read()) >= 0) {
+            if (c == '\n') break;
+            if (c != '\r' && b.size() < 16384) b.write(c);
+            if (b.size() >= 16384) break;
+        }
+        if (c < 0 && b.size() == 0) return null;
+        return new String(b.toByteArray(), "UTF-8");
+    }
+
+    /** 出错提前响应前把已声明的小请求体读掉，避免客户端看到 connection reset 而读不到错误文案。 */
+    private static void drainHttpBody(java.io.InputStream in, long length) {
+        if (length <= 0) return;
+        byte[] skip = new byte[8192];
+        long left = Math.min(length, SoundLibrary.LIMIT);
+        try {
+            while (left > 0) {
+                int n = in.read(skip, 0, (int)Math.min(skip.length, left));
+                if (n < 0) break;
+                left -= n;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void writeHttpResponse(java.io.OutputStream out, int code, String type, String body)
+            throws java.io.IOException {
+        byte[] bytes = body.getBytes("UTF-8");
+        String reason = code == 200 ? "OK" : code == 400 ? "Bad Request" : code == 404 ? "Not Found"
+                : code == 405 ? "Method Not Allowed" : code == 413 ? "Payload Too Large"
+                : code == 415 ? "Unsupported Media Type" : code == 500 ? "Internal Server Error" : "Error";
+        String head = "HTTP/1.1 " + code + " " + reason + "\r\n"
+                + "Content-Type: " + type + "; charset=utf-8\r\n"
+                + "Content-Length: " + bytes.length + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+        out.write(head.getBytes("UTF-8"));
+        out.write(bytes);
+        out.flush();
+    }
+
+    private void handleUploadClient(java.net.Socket sock) {
+        try (java.net.Socket s = sock) {
+            s.setSoTimeout(15000);
+            java.io.InputStream in = s.getInputStream();
+            java.io.OutputStream out = s.getOutputStream();
+            String first = readHttpLine(in);
+            if (first == null) return;
+            String[] req = first.split(" ");
+            if (req.length < 2) return;
+            String method = req[0], target = req[1];
+            java.util.Map<String, String> headers = new java.util.HashMap<>();
+            String h;
+            while ((h = readHttpLine(in)) != null && !h.isEmpty()) {
+                int colon = h.indexOf(':');
+                if (colon > 0) headers.put(h.substring(0, colon).trim().toLowerCase(Locale.ROOT), h.substring(colon + 1).trim());
+            }
+            if ("GET".equals(method)) {
+                if ("/".equals(target) || target.startsWith("/?")) writeHttpResponse(out, 200, "text/html", uploadPageHtml());
+                else writeHttpResponse(out, 404, "text/plain", "Not found");
+                return;
+            }
+            if (!"POST".equals(method) || !target.startsWith("/upload")) {
+                writeHttpResponse(out, 405, "text/plain", "Method Not Allowed");
+                return;
+            }
+            long length;
+            try { length = Long.parseLong(headers.getOrDefault("content-length", "0")); }
+            catch (Throwable t) { length = 0; }
+            if (length <= 0) {
+                writeHttpResponse(out, 400, "text/plain", "失败：缺少 Content-Length 或请求体为空");
+                return;
+            }
+            if (length > SoundLibrary.LIMIT) {
+                writeHttpResponse(out, 413, "text/plain", "失败：音频文件应小于 8 MiB");
+                return;
+            }
+            if (length < 16) {
+                drainHttpBody(in, length);
+                writeHttpResponse(out, 400, "text/plain", "失败：文件过小，不是有效的 MP3 / WAV");
+                return;
+            }
+            String rawName = "自定义音效.wav";
+            String batch = "";
+            int batchCount = 0;
+            int queryAt = target.indexOf('?');
+            if (queryAt >= 0) {
+                for (String part : target.substring(queryAt + 1).split("&")) {
+                    int eq = part.indexOf('=');
+                    if (eq <= 0) continue;
+                    String key = part.substring(0, eq);
+                    String value;
+                    try { value = java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8"); }
+                    catch (Throwable ignored) { continue; }
+                    if ("name".equals(key)) rawName = value;
+                    else if ("batch".equals(key)) batch = value;
+                    else if ("count".equals(key)) {
+                        try { batchCount = Integer.parseInt(value); } catch (Throwable ignored) { batchCount = 0; }
+                    }
+                }
+            }
+            if (batchCount > 5 || (!batch.isEmpty() && batchCount < 1)) {
+                drainHttpBody(in, length);
+                writeHttpResponse(out, 400, "text/plain", "失败：一次最多上传 5 个文件");
+                return;
+            }
+            if (batchCount < 2) batch = "";
+            if (!batch.isEmpty() && !beginSoundBatchItem(batch, batchCount)) {
+                drainHttpBody(in, length);
+                writeHttpResponse(out, 400, "text/plain", "失败：该批次超过 5 个文件");
+                return;
+            }
+            rawName = rawName.replace('\\', '/');
+            int slash = rawName.lastIndexOf('/');
+            if (slash >= 0) rawName = rawName.substring(slash + 1);
+            String display = rawName.trim();
+            String lowerName = display.toLowerCase(Locale.ROOT);
+            boolean isMp3 = lowerName.endsWith(".mp3");
+            boolean isWav = lowerName.endsWith(".wav");
+            if (!isMp3 && !isWav) {
+                drainHttpBody(in, length);
+                writeHttpResponse(out, 415, "text/plain", "失败：仅支持 MP3 和 WAV 两种格式");
+                finishSoundBatchItem(batch, display, false, "仅支持 MP3 和 WAV 两种格式");
+                return;
+            }
+            int extDot = display.lastIndexOf('.');
+            if (extDot > 0) display = display.substring(0, extDot);
+            if (display.isEmpty()) display = "自定义音效";
+            if (display.length() > 48) display = display.substring(0, 48);
+            String id = "u" + Long.toString(System.currentTimeMillis(), 36)
+                    + Integer.toHexString((display + System.nanoTime()).hashCode());
+            id = id.replaceAll("[^a-z0-9]", "");
+            File source = new File(soundWavDir(), id + (isMp3 ? ".mp3" : ".wav"));
+            byte[] buf = new byte[1 << 16];
+            long left = length;
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(source);
+            try {
+                while (left > 0) {
+                    int n = in.read(buf, 0, (int)Math.min(buf.length, left));
+                    if (n < 0) break;
+                    fo.write(buf, 0, n);
+                    left -= n;
+                }
+                fo.flush();
+            } finally { fo.close(); }
+            if (left != 0) {
+                source.delete();
+                writeHttpResponse(out, 400, "text/plain", "失败：上传中断");
+                finishSoundBatchItem(batch, display, false, "上传中断");
+                return;
+            }
+            String desc;
+            try {
+                desc = isMp3 ? probeMp3(source) : SoundLibrary.describe(source);
+            }
+            catch (Exception e) {
+                source.delete();
+                writeHttpResponse(out, 400, "text/plain", "失败：不是可用的 " + (isMp3 ? "MP3" : "WAV") + "（" + e.getMessage() + "）");
+                finishSoundBatchItem(batch, display, false, "不是可用的 " + (isMp3 ? "MP3" : "WAV") + "：" + e.getMessage());
+                return;
+            }
+            Log.i(TAG, "sound upload received id=" + id + " name=" + display + " bytes=" + source.length() + " " + desc);
+            sp.edit().putString("custom_sound_name_" + id, display).apply();
+            writeHttpResponse(out, 200, "text/plain", "上传成功：" + display + "（" + desc + "）\n车机正在转换为 WEM，稍候在页面下方下拉选择。");
+            convertAndRegister(id, display, source, batch);
+        } catch (Throwable t) {
+            Log.w(TAG, "sound upload client: " + t);
+        }
+    }
+
+    private void startUploadServer() {
+        if (uploadServerRunning) return;
+        uploadServerRunning = true;
+        uploadAddress = "http://" + pickCarIp() + ":8787/";
+        uploadNotice = "上传服务已启动（仅展开上传面板时运行），等待上传 MP3/WAV，最多 5 个…";
+        new Thread(() -> {
+            try {
+                java.net.ServerSocket ss = new java.net.ServerSocket(8787);
+                uploadServer = ss;
+                while (uploadServerRunning) {
+                    java.net.Socket s = ss.accept();
+                    new Thread(() -> handleUploadClient(s), "q07-sound-upload").start();
+                }
+            } catch (Throwable t) {
+                if (uploadServerRunning) {
+                    uploadNotice = "上传服务启动失败：" + t.getMessage();
+                    refreshSoundUiSoon();
+                }
+            } finally {
+                uploadServerRunning = false;
+                uploadServer = null;
+            }
+        }, "q07-sound-upload-accept").start();
+    }
+
+    private void stopUploadServer() {
+        uploadServerRunning = false;
+        java.net.ServerSocket ss = uploadServer;
+        uploadServer = null;
+        if (ss != null) try { ss.close(); } catch (Throwable ignored) {}
+    }
+
+    private void renderSceneSoundCard(LinearLayout parent, final int scene) {
+        final String prefix = scene == 0 ? "210001-" : "210002-";
+        String applied = scene == 0 ? soundAppliedGuest : soundAppliedLock;
+        final java.util.List<CustomSound> snapshot;
+        synchronized (customSounds) { snapshot = new ArrayList<>(customSounds); }
+        LinearLayout card = card(SOUND_SCENES[scene]);
+        TextView heading = (TextView) card.getChildAt(0);
+        card.removeView(heading);
+        card.setPadding(dp(16), dp(6), dp(16), dp(14));
+        LinearLayout header = hrow(card);
+        header.setPadding(0, 0, 0, 0);
+        addWide(header, heading, 1f);
+        Button restore = ghost("恢复车机设置",
+                v -> restoreVehicleSound(scene));
+        restore.setTextSize(13 * SCALE);
+        restore.setPadding(dp(8), 0, dp(8), 0);
+        restore.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple),
+                round(Color.TRANSPARENT, 0, 10), null));
+        restore.setContentDescription(SOUND_SCENES[scene] + "，恢复车机设置");
+        header.addView(restore, new LinearLayout.LayoutParams(-2, dp(46)));
+        final java.util.List<String> labels = new ArrayList<>();
+        labels.add("选择音效");
+        for (CustomSound cs : snapshot) labels.add(cs.name);
+        final android.widget.ArrayAdapter<String> adapter =
+                new android.widget.ArrayAdapter<String>(ctx, android.R.layout.simple_spinner_item, labels) {
+                    @Override public View getView(int position, View convertView, ViewGroup parentView) {
+                        View v = super.getView(position, convertView, parentView);
+                        if (v instanceof TextView) {
+                            TextView t = (TextView) v;
+                            t.setText(labels.get(position));
+                            t.setTextColor(cText);
+                            t.setTextSize(16 * SCALE);
+                            t.setTypeface(Typeface.DEFAULT_BOLD);
+                            t.setSingleLine(true);
+                            t.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                            t.setPadding(dp(10), dp(10), dp(6), dp(10));
+                        }
+                        return v;
+                    }
+                    @Override public View getDropDownView(int position, View convertView, ViewGroup parentView) {
+                        View v = super.getDropDownView(position, convertView, parentView);
+                        if (v instanceof TextView) {
+                            TextView t = (TextView) v;
+                            t.setText(labels.get(position));
+                            t.setTextColor(cText);
+                            t.setTextSize(16 * SCALE);
+                            t.setTypeface(Typeface.DEFAULT_BOLD);
+                            t.setBackgroundColor(cCard);
+                            t.setPadding(dp(16), dp(14), dp(16), dp(14));
+                        }
+                        return v;
+                    }
+                };
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        final android.widget.Spinner spinner = new android.widget.Spinner(ctx);
+        spinner.setAdapter(adapter);
+        spinner.setMinimumHeight(dp(52));
+        spinner.setBackgroundTintList(ColorStateList.valueOf(cAccent));
+        int selected = 0;
+        if (applied != null && applied.startsWith(prefix)) {
+            String id = applied.substring(prefix.length());
+            for (int i = 0; i < snapshot.size(); i++) {
+                if (snapshot.get(i).id.equals(id)) { selected = i + 1; break; }
+            }
+        }
+        spinner.setSelection(selected, false);
+        spinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> p, View view, int position, long rowId) {
+                if (position <= 0 || position - 1 >= snapshot.size()) return;
+                CustomSound cs = snapshot.get(position - 1);
+                String targetCode = prefix + cs.id;
+                String current = scene == 0 ? soundAppliedGuest : soundAppliedLock;
+                if (targetCode.equals(current)) return;
+                deployAndApplyCustom(scene, cs);
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        LinearLayout selector = new LinearLayout(ctx);
+        selector.setBackground(round(cBg, cBorder, 12));
+        selector.setPadding(dp(6), 0, dp(6), 0);
+        selector.addView(spinner, new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout controls = hrow(card);
+        controls.setPadding(0, dp(4), 0, 0);
+        addWide(controls, selector, 1f);
+        Button refresh = ghost("刷新", v -> refreshVehicleSoundState());
+        refresh.setContentDescription("刷新" + SOUND_SCENES[scene]);
+        refresh.setBackground(new RippleDrawable(ColorStateList.valueOf(cRipple),
+                round(darkNow ? 0x244C8DFF : 0x112563EB, 0, 12), null));
+        controls.addView(refresh, new LinearLayout.LayoutParams(dp(82), dp(52)));
+        String status = scene == 0 ? soundStatus0 : soundStatus1;
+        if (status != null && (status.contains("失败") || status.contains("找不到"))) {
+            note(card, status.contains("找不到") ? "音效文件缺失，请重新上传" : "操作失败，请刷新后重试");
+        } else if (soundBusy && soundBusyScene == scene) {
+            note(card, "正在应用…");
+        }
+        parent.addView(card);
+    }
+
+    private void renderSoundHub() {
+        final LinearLayout list = soundList;
+        if (list == null) return;
+        soundUiRefresh = () -> renderSoundHub();
+        loadCustomLibrary();
+        final java.util.List<CustomSound> snapshot;
+        synchronized (customSounds) { snapshot = new ArrayList<>(customSounds); }
+        list.removeAllViews();
+
+        boolean wide = ctx.getResources().getDisplayMetrics().widthPixels >= dp(820);
+        LinearLayout scenes = new LinearLayout(ctx);
+        scenes.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        list.addView(scenes, new LinearLayout.LayoutParams(-1, -2));
+        renderSceneSoundCard(scenes, 0);
+        renderSceneSoundCard(scenes, 1);
+        if (wide) {
+            for (int i = 0; i < 2; i++) {
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, -1, 1f);
+                lp.topMargin = dp(12);
+                if (i == 0) lp.rightMargin = dp(12);
+                scenes.getChildAt(i).setLayoutParams(lp);
+            }
+        }
+
+        LinearLayout upload = card("自定义音效库");
+        TextView title = (TextView) upload.getChildAt(0);
+        upload.removeView(title);
+        LinearLayout upHead = hrow(upload);
+        upHead.setPadding(0, 0, 0, 0);
+        title.setText("音效库  ·  " + snapshot.size() + " 首");
+        title.setTextSize(18 * SCALE);
+        addWide(upHead, title, 1f);
+        Button uploadButton = mkButton(showUploadPanel ? "收起上传" : "上传音效", !showUploadPanel);
+        uploadButton.setOnClickListener(v -> {
+            showUploadPanel = !showUploadPanel;
+            if (showUploadPanel) startUploadServer(); else stopUploadServer();
+            renderSoundHub();
+        });
+        upHead.addView(uploadButton, new LinearLayout.LayoutParams(-2, -2));
+        if (showUploadPanel) {
+            note(upload, "连接同一热点后，在浏览器打开");
+            upload.addView(tv(uploadAddress.isEmpty() ? "正在启动…" : uploadAddress, 16, cAccent, true));
+            note(upload, "支持 MP3、WAV · 可多选，最多 5 个 · 单个文件小于 8 MiB");
+        }
+        if (uploadNotice != null && !uploadNotice.isEmpty()) note(upload, uploadNotice);
+        LinearLayout lib = upload;
+        if (snapshot.isEmpty()) {
+            note(lib, "暂无音效，请先上传");
+        } else {
+            for (final CustomSound cs : snapshot) {
+                View divider = new View(ctx);
+                divider.setBackgroundColor(cBorder);
+                LinearLayout.LayoutParams sep = new LinearLayout.LayoutParams(-1, dp(1));
+                sep.topMargin = dp(10);
+                lib.addView(divider, sep);
+                LinearLayout row = hrow(lib);
+                addWide(row, tv(cs.name, 16, cText, true), 1f);
+                row.addView(ghost("试听原声", v -> {
+                    if (cs.wavFile != null && cs.wavFile.isFile()) togglePreview(cs.wavFile);
+                    else host.toast("找不到源文件（MP3/WAV），仅可应用已转换的 WEM。");
+                }), new LinearLayout.LayoutParams(dp(104), -2));
+                final boolean inUse = isCustomInUse(cs);
+                final boolean deleteEnabled = !inUse && !soundBusy;
+                Button deleteButton = ghost("删除", v -> confirmDeleteCustom(cs));
+                deleteButton.setEnabled(deleteEnabled);
+                deleteButton.setAlpha(deleteEnabled ? 1f : 0.35f);
+                deleteButton.setTextColor(deleteEnabled ? 0xFFEF4444 : 0xFF6B7280);
+                LinearLayout.LayoutParams removeLp = new LinearLayout.LayoutParams(dp(86), -2);
+                removeLp.leftMargin = dp(8);
+                row.addView(deleteButton, removeLp);
+            }
+        }
+        list.addView(lib);
+    }
+
+    private void buildSoundSettings(LinearLayout page) {
+        stopSound();
+        soundList = new LinearLayout(ctx);
+        soundList.setOrientation(LinearLayout.VERTICAL);
+        page.addView(soundList, new LinearLayout.LayoutParams(-1, -2));
+        renderSoundHub();
+        refreshVehicleSoundState();
+    }
+
     private void buildSettingsPage(LinearLayout page) {
         // 外观
         LinearLayout theme = card("外观");
@@ -4513,6 +5836,8 @@ public class Q07Plugin implements Plugin {
                             }, 0);
                         } catch (Throwable ignored) {}
                         Log.i(TAG, "CA2 connected");
+                        // 首个页面构建时服务可能尚未绑定完成，连接后自动补一次音效回读。
+                        ui.post(() -> refreshVehicleSoundState());
                     }
                     @Override public void onServiceDisconnected(ComponentName name) {
                         caBinder2 = null;
@@ -4529,6 +5854,40 @@ public class Q07Plugin implements Plugin {
             } catch (Throwable t) {
                 caBinding2 = false;
                 Log.w(TAG, "CA2 bind: " + t);
+            }
+        }
+        if (caBinder3 == null && now - caLastTry3 >= 5000) {
+            caLastTry3 = now;
+            if (caConn3 == null) {
+                caConn3 = new ServiceConnection() {
+                    @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+                        caBinder3 = binder;
+                        caBinding3 = false;
+                        try {
+                            binder.linkToDeath(new IBinder.DeathRecipient() {
+                                @Override public void binderDied() {
+                                    caBinder3 = null;
+                                    caOk3 = false;
+                                }
+                            }, 0);
+                        } catch (Throwable ignored) {}
+                        Log.i(TAG, "CA3 connected");
+                    }
+                    @Override public void onServiceDisconnected(ComponentName name) {
+                        caBinder3 = null;
+                        caOk3 = false;
+                        caBinding3 = false;
+                        Log.w(TAG, "CA3 disconnected");
+                    }
+                };
+            }
+            try {
+                caBinding3 = ctx.bindService(new Intent(CA_ACTION3).setPackage(CA_PKG),
+                        caConn3, Context.BIND_AUTO_CREATE);
+                if (!caBinding3) Log.w(TAG, "CA3 bind returned false");
+            } catch (Throwable t) {
+                caBinding3 = false;
+                Log.w(TAG, "CA3 bind: " + t);
             }
         }
     }
@@ -4877,5 +6236,3 @@ public class Q07Plugin implements Plugin {
         return box;
     }
 }
-
-

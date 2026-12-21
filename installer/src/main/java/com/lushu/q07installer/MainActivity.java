@@ -92,7 +92,7 @@ public final class MainActivity extends Activity {
         root.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("v1.1 · 内置 carapp v3.12 · 手机开热点 → 车机连上热点 → 点一下安装，无需电脑");
+        sub.setText("v1.2 · 内置 carapp v3.13 · 手机开热点 → 车机连上热点 → 点一下安装，无需电脑");
         sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         sub.setTextColor(Color.rgb(107, 114, 128));
         sub.setPadding(0, dp(4), 0, dp(14));
